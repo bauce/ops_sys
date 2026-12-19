@@ -18,7 +18,8 @@ ARG PIP_INDEX_URL=https://pypi.org/simple
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     TZ=Asia/Shanghai \
-    OPS_DB=/app/backend/data/ops.db
+    OPS_DB=/app/backend/data/ops.db \
+    PORT=8008
 
 WORKDIR /app
 
@@ -39,7 +40,7 @@ RUN mkdir -p /app/backend/data/uploads
 EXPOSE 8008
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8008/api/health || exit 1
+    CMD curl -fsS "http://127.0.0.1:${PORT}/api/health" || exit 1
 
 WORKDIR /app/backend
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8008", "--workers", "1", "--proxy-headers", "--forwarded-allow-ips", "*"]
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT} --workers 1 --proxy-headers --forwarded-allow-ips '*'"]

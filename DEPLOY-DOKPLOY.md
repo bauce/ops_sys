@@ -47,7 +47,9 @@ Dokploy → **Projects** → 新建/进入项目 → **Create Application**，�
 
 ### 3. 端口
 
-- **Port**：`8008`（容器内监听端口）
+- **Port**：`8008`（容器内监听端口，默认值）
+
+> **想换端口？** 在 Environment 里加 `PORT=9000`，同时在 Dokploy 的 **Port** 和 **Domains → Internal Port** 填同一个端口。`PORT` 只控制容器内 uvicorn 监听端口，Dokploy 的转发端口不会自动跟随，需要手动同步。
 
 > 若是 Git 仓库放在国内，构建时 npm / pip 可能较慢，可在 **Build Args** 增加：
 > `NPM_REGISTRY=https://registry.npmmirror.com`
@@ -99,7 +101,7 @@ Dokploy → **Projects** → 新建/进入项目 → **Create Application**，�
 1. 项目 → **Create Compose**
 2. Provider 选择仓库、分支 `main`
 3. **Compose Path**：`docker-compose.yml`
-4. 在 Compose 服务的 **Domains** 中添加域名，容器端口填 `8008`
+4. 在 Compose 服务的 **Domains** 中添加域名，容器端口填 `8008`（若 Environment 里改了 `PORT`，这里填同一个值）
 5. Environment 里可设置 `OPS_PUBLIC_BASE_URL`
 6. Deploy
 

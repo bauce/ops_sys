@@ -10,15 +10,16 @@ services:
     environment:
       TZ: Asia/Shanghai
       OPS_DB: /app/backend/data/ops.db
+      PORT: ${PORT:-8008}
       OPS_PUBLIC_BASE_URL: ${OPS_PUBLIC_BASE_URL:-}
       OPS_TEST_MODE: ${OPS_TEST_MODE:-0}
       OPS_SEED_TEST_DATA: ${OPS_SEED_TEST_DATA:-0}
     expose:
-      - "8008"
+      - "${PORT:-8008}"
     volumes:
       - ops_data:/app/backend/data
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8008/api/health"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:$$PORT/api/health"]
       interval: 30s
       timeout: 5s
       retries: 3
