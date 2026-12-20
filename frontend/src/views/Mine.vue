@@ -101,11 +101,17 @@
     </el-dialog>
 
     <!-- 确认 + 评价 + 签名 -->
-    <el-dialog v-model="confirmVisible" title="确认维修完成" width="460px" align-center>
-      <p class="muted" style="font-size: 13px; margin-top: 0">
+    <el-dialog v-model="confirmVisible" title="确认维修完成" width="min(480px, 94vw)" align-center>
+      <div v-if="current" class="confirm-summary">
+        <div class="cs-title">{{ current.device }}</div>
+        <div class="cs-line">📍 {{ current.location }}</div>
+        <div v-if="current.solve_note" class="cs-line">🛠 {{ current.solve_note }}</div>
+        <div v-if="current.finished_at" class="cs-line">🕒 处理完成于 {{ fmtTime(current.finished_at) }}</div>
+      </div>
+      <p class="muted" style="font-size: 13px; margin: 12px 0 0">
         确认后工单将归档，请对本次服务评分并手写签名。
       </p>
-      <div style="margin: 8px 0 4px; font-size: 13px">本次服务满意度</div>
+      <div style="margin: 10px 0 4px; font-size: 13px">本次服务满意度</div>
       <el-rate
         v-model="confirmForm.rating"
         show-text
@@ -119,13 +125,18 @@
         placeholder="补充说明（选填）"
         style="margin-top: 14px"
       />
-      <div style="margin: 14px 0 6px; font-size: 13px">
-        手写签名 <span style="color: #ef4444">*</span>
+      <div class="sign-head">
+        <span style="font-size: 13px">手写签名 <span style="color: #ef4444">*</span></span>
+        <span class="sign-tip" :class="{ on: signed }">
+          {{ signed ? '已签名' : '签名将随工单归档' }}
+        </span>
       </div>
-      <sign-pad ref="signRef" />
+      <sign-pad :key="confirmKey" ref="signRef" @change="onSignChange" />
       <template #footer>
         <el-button @click="confirmVisible = false">取消</el-button>
-        <el-button type="primary" :loading="submitting" @click="doConfirm">确认完成</el-button>
+        <el-button type="primary" :loading="submitting" :disabled="!signed" @click="doConfirm">
+          确认完成
+        </el-button>
       </template>
     </el-dialog>
   </div>
@@ -152,6 +163,8 @@ const tail = ref('')
 const activeTail = ref('')
 const confirmForm = reactive({ rating: 5, comment: '' })
 const signRef = ref(null)
+const confirmKey = ref(0)
+const signed = ref(false)
 
 const isLookup = computed(() => !!activeTail.value)
 
@@ -217,14 +230,19 @@ function openConfirm(item) {
   current.value = item
   confirmForm.rating = 5
   confirmForm.comment = ''
+  signed.value = false
+  confirmKey.value += 1
   confirmVisible.value = true
-  setTimeout(() => signRef.value?.clear(), 50)
+}
+
+function onSignChange(value) {
+  signed.value = value
 }
 
 async function doConfirm() {
   const signature = signRef.value?.toDataURL() || ''
   if (!signature) {
-    ElMessage.warning('请先手写签名')
+    ElMessage.warning('请先完整手写签名')
     return
   }
   submitting.value = true
@@ -284,6 +302,41 @@ async function cancelTicket(item) {
   font-size: 12.5px;
   display: flex;
   align-items: center;
+}
+
+.confirm-summary {
+  background: #f6f9ff;
+  border: 1px solid #e3ebf8;
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
+.cs-title {
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.cs-line {
+  font-size: 12.5px;
+  color: var(--ink-3);
+  margin-top: 2px;
+}
+
+.sign-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 14px 0 6px;
+}
+
+.sign-tip {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.sign-tip.on {
+  color: #2f6feb;
 }
 
 .tail-note {

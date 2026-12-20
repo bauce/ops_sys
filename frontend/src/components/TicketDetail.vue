@@ -96,7 +96,7 @@
       <img
         :src="ticket.signature"
         alt="签名"
-        style="max-width: 240px; width: 60%; border: 1px solid var(--line); border-radius: 8px; background: #fff"
+        style="max-width: 260px; max-height: 120px; padding: 6px; border: 1px solid var(--line); border-radius: 8px; background: #fff"
       />
     </template>
 
