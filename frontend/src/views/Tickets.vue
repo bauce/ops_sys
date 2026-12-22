@@ -74,9 +74,15 @@
             <span class="muted" style="font-size: 12.5px">{{ fmtTime(row.created_at) }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="90" align="center">
+        <el-table-column label="操作" width="120" align="center">
           <template #default="{ row }">
             <el-button link type="primary" @click.stop="openTicket(row)">详情</el-button>
+            <el-button
+              v-if="row.status === 'pending_confirm' && row.source === 'self' && canSelfConfirm"
+              link
+              type="success"
+              @click.stop="openSelfConfirm(row)"
+            >确认</el-button>
           </template>
         </el-table-column>
         <template #empty><div class="empty-hint">没有符合条件的工单</div></template>
@@ -91,7 +97,8 @@
           <div class="m-ticket-device">{{ row.device }}</div>
           <div class="m-ticket-loc">{{ row.location }}</div>
           <div class="m-ticket-tags">
-            <el-tag size="small" effect="plain" type="info">{{ row.fault_type }}</el-tag>
+            <el-tag v-if="row.source === 'self'" size="small" effect="plain" type="success">自主报障</el-tag>
+            <el-tag size="small" effect="plain" type="info">{{ row.final_fault_type || row.fault_type }}</el-tag>
             <el-tag v-if="row.expect_time === '立即上门'" size="small" effect="plain" type="warning">立即上门</el-tag>
             <el-tag v-else-if="row.expect_time" size="small" effect="plain">{{ row.expect_time }}</el-tag>
             <el-tag v-else-if="row.source !== 'self'" size="small" effect="plain" type="warning">立即上门</el-tag>
@@ -99,6 +106,12 @@
           <div class="m-ticket-meta">
             <span>{{ row.contact_name }} · {{ row.contact_phone }}</span>
             <span>{{ row.assignee_name || '未指派' }} · {{ fmtTime(row.created_at) }}</span>
+          </div>
+          <div
+            v-if="row.status === 'pending_confirm' && row.source === 'self' && canSelfConfirm"
+            style="margin-top: 8px; display: flex; justify-content: flex-end"
+          >
+            <el-button size="small" type="success" @click.stop="openSelfConfirm(row)">确认完成</el-button>
           </div>
         </div>
         <div v-if="!items.length && !loading" class="empty-hint">没有符合条件的工单</div>
@@ -327,9 +340,18 @@
             <el-button v-if="canDispatch" @click="openAssign()">改派</el-button>
             <el-button v-if="canDispatch" type="danger" plain @click="closeVisible = true">关闭工单</el-button>
           </template>
-          <div v-else-if="detail.status === 'pending_confirm'" class="muted" style="font-size: 13px">
-            ⏳ 已提交处理结果，等待报障人确认
-          </div>
+          <template v-else-if="detail.status === 'pending_confirm'">
+            <template v-if="detail.source === 'self'">
+              <el-button v-if="canSelfConfirm" type="primary" @click="openSelfConfirm(detail)">确认完成</el-button>
+              <span v-else class="muted" style="font-size: 13px">
+                ⏳ 自主报障待确认（需「自主报障确认」权限人员确认）
+              </span>
+              <el-button v-if="canDispatch" type="danger" plain @click="closeVisible = true">关闭工单</el-button>
+            </template>
+            <div v-else class="muted" style="font-size: 13px">
+              ⏳ 已提交处理结果，等待报障人确认
+            </div>
+          </template>
         </div>
       </div>
       <el-skeleton v-else :rows="8" animated />
@@ -492,6 +514,46 @@
       </template>
     </el-dialog>
 
+    <!-- 确认自主报障完成 -->
+    <el-dialog v-model="confirmVisible" title="确认自主报障完成" width="min(480px, 94vw)" align-center>
+      <div v-if="confirmTarget" class="finish-summary" style="flex-direction: column; align-items: flex-start; gap: 3px">
+        <div>
+          <span class="mono">{{ confirmTarget.code }}</span>
+          <span class="sep"> · </span>
+          <b>{{ confirmTarget.device }}</b>
+        </div>
+        <div class="muted" style="font-size: 12.5px">📍 {{ confirmTarget.location }}</div>
+        <div v-if="confirmTarget.solve_note" class="muted" style="font-size: 12.5px">🛠 {{ confirmTarget.solve_note }}</div>
+      </div>
+      <el-form label-position="top">
+        <el-form-item label="验收评分">
+          <el-rate
+            v-model="confirmForm.rating"
+            show-text
+            :texts="['很不满意', '不满意', '一般', '满意', '非常满意']"
+          />
+        </el-form-item>
+        <el-form-item label="确认说明（选填）">
+          <el-input
+            v-model="confirmForm.comment"
+            type="textarea"
+            :rows="2"
+            maxlength="200"
+            placeholder="补充验收情况或说明（选填）"
+          />
+        </el-form-item>
+        <el-form-item label="手写签名（选填）">
+          <div style="width: 100%">
+            <sign-pad :key="confirmKey" ref="confirmSignRef" />
+          </div>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="confirmVisible = false">取消</el-button>
+        <el-button type="primary" :loading="submitting" @click="doSelfConfirm">确认完成</el-button>
+      </template>
+    </el-dialog>
+
     <!-- 关闭工单 -->
     <el-dialog v-model="closeVisible" title="关闭工单" width="420px" align-center>
       <el-input v-model="closeReason" type="textarea" :rows="3" placeholder="请填写关闭原因，如：重复报障、报障人撤销" maxlength="200" />
@@ -511,6 +573,7 @@ import { Close, Delete, Plus, Refresh, Search } from '@element-plus/icons-vue'
 import { api } from '../api'
 import { auth } from '../store'
 import { can, canDispatch as canDispatchRole, fmtTime, statusMeta } from '../utils'
+import SignPad from '../components/SignPad.vue'
 
 const route = useRoute()
 const items = ref([])
@@ -550,9 +613,15 @@ const finishForm = reactive({
 
 const closeVisible = ref(false)
 const closeReason = ref('')
+const confirmVisible = ref(false)
+const confirmTarget = ref(null)
+const confirmForm = reactive({ rating: 5, comment: '' })
+const confirmSignRef = ref(null)
+const confirmKey = ref(0)
 const submitting = ref(false)
 
 const canDispatch = computed(() => canDispatchRole(auth.staff))
+const canSelfConfirm = computed(() => can(auth.staff, 'ticket.self_confirm'))
 const canHandle = computed(() => {
   if (!detail.value || !auth.staff) return false
   if (can(auth.staff, 'ticket.dispatch')) return true
@@ -774,6 +843,38 @@ async function doFinish() {
     ElMessage.success('处理结果已提交，等待报障人确认')
     finishVisible.value = false
     await Promise.all([refreshDetail(), loadList(), loadOptions()])
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    submitting.value = false
+  }
+}
+
+function openSelfConfirm(target) {
+  confirmTarget.value = target
+  confirmForm.rating = 5
+  confirmForm.comment = ''
+  confirmKey.value += 1
+  confirmVisible.value = true
+}
+
+async function doSelfConfirm() {
+  if (!confirmTarget.value) return
+  const signature = confirmSignRef.value?.toDataURL() || ''
+  submitting.value = true
+  try {
+    await api.confirmSelfTicket(confirmTarget.value.id, {
+      rating: confirmForm.rating,
+      comment: confirmForm.comment,
+      signature,
+    })
+    ElMessage.success('已确认完成并归档')
+    confirmVisible.value = false
+    const tasks = [loadList()]
+    if (drawerVisible.value && detail.value?.id === confirmTarget.value.id) {
+      tasks.push(refreshDetail())
+    }
+    await Promise.all(tasks)
   } catch (e) {
     ElMessage.error(e.message)
   } finally {

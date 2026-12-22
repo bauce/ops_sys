@@ -6,6 +6,7 @@ PERMISSION_CATALOG = [
         ("ticket.view", "查看工单"),
         ("ticket.dispatch", "受理 / 派单 / 改派"),
         ("ticket.handle", "上门处理"),
+        ("ticket.self_confirm", "自主报障确认"),
     ]),
     ("物资", [
         ("material.view", "查看物资"),
@@ -30,7 +31,7 @@ ALL_PERMISSIONS = {key for _, items in PERMISSION_CATALOG for key, _ in items}
 BUILTIN_PERMISSIONS = {
     "admin": set(ALL_PERMISSIONS),
     "dispatcher": {
-        "ticket.view", "ticket.dispatch",
+        "ticket.view", "ticket.dispatch", "ticket.self_confirm",
         "material.view", "material.manage", "material.approve",
         "asset.view", "asset.manage",
         "room.manage", "duty.manage", "report.view", "user.manage",

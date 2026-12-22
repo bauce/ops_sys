@@ -20,7 +20,7 @@ from ..media import (
     validate_media_url,
 )
 from .duty import today_duty
-from ..schemas import AcceptIn, FinishIn, ManualTicketIn, SelfTicketIn
+from ..schemas import AcceptIn, ConfirmIn, FinishIn, ManualTicketIn, SelfTicketIn
 from ..security import current_staff, has_perm, has_role, parse_roles, require_permissions
 from ..tickets_common import (
     STATUS_TEXT,
@@ -736,6 +736,46 @@ def finish(
     add_log(conn, ticket_id, staff_actor(staff), "提交处理结果", "；".join(log_parts))
     conn.commit()
     return {"ok": True, "status": "pending_confirm", "status_text": "待确认"}
+
+
+@router.post("/{ticket_id}/confirm")
+def confirm_self_ticket(
+    ticket_id: int,
+    payload: ConfirmIn,
+    conn: sqlite3.Connection = Depends(get_db),
+    staff: dict = Depends(require_permissions("ticket.self_confirm")),
+):
+    """后台确认自主报障工单完成（需 ticket.self_confirm 权限）。"""
+    t = _get_ticket(conn, ticket_id)
+    if t["source"] != "self":
+        raise HTTPException(
+            status_code=400,
+            detail="仅自主报障工单支持后台确认，普通报障请由报障人确认",
+        )
+    if t["status"] == "confirmed":
+        raise HTTPException(status_code=400, detail="该工单已确认")
+    if t["status"] != "pending_confirm":
+        raise HTTPException(status_code=400, detail="工单尚未处理完成，暂不能确认")
+
+    signature = (payload.signature or "").strip()
+    if signature:
+        if not signature.startswith("data:image/png;base64,"):
+            raise HTTPException(status_code=400, detail="签名格式不正确，请重新签名")
+        if len(signature) > 600_000:
+            raise HTTPException(status_code=400, detail="签名图片过大，请重签")
+
+    rating = max(1, min(5, int(payload.rating)))
+    comment = (payload.comment or "").strip()
+    ts = now()
+    conn.execute(
+        "UPDATE tickets SET status='confirmed', confirm_at=?, rating=?,"
+        " confirm_comment=?, signature=?, updated_at=? WHERE id=?",
+        (ts, rating, comment, signature, ts, ticket_id),
+    )
+    note = f"满意度 {rating} 星" + (f"；{comment}" if comment else "")
+    add_log(conn, ticket_id, staff_actor(staff), "后台确认完成（自主报障）", note)
+    conn.commit()
+    return {"ok": True, "status": "confirmed", "status_text": "已完成"}
 
 
 @router.post("/{ticket_id}/close")

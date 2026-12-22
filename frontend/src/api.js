@@ -81,6 +81,7 @@ export const api = {
   assignTicket: (id, assignee_id) => req(`/api/staff/tickets/${id}/assign`, { method: 'POST', body: { assignee_id } }),
   startTicket: (id) => req(`/api/staff/tickets/${id}/start`, { method: 'POST', body: {} }),
   finishTicket: (id, data) => req(`/api/staff/tickets/${id}/finish`, { method: 'POST', body: data }),
+  confirmSelfTicket: (id, data) => req(`/api/staff/tickets/${id}/confirm`, { method: 'POST', body: data }),
   closeTicket: (id, reason) => req(`/api/staff/tickets/${id}/close`, { method: 'POST', body: { reason } }),
   overview: () => req('/api/staff/tickets/stats/overview'),
   reportSummary: (period, anchor) => req('/api/staff/reports/summary', { params: { period, anchor } }),
