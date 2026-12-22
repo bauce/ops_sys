@@ -1,21 +1,17 @@
 """敏感信息加解密（设备管理密码）。"""
 from cryptography.fernet import Fernet, InvalidToken
 
+from .db import get_setting, set_setting
+
 PREFIX = "enc:v1:"
 
 
 def _key(conn) -> bytes:
-    row = conn.execute(
-        "SELECT value FROM settings WHERE key = 'asset_secret'"
-    ).fetchone()
-    if row and row["value"]:
-        return row["value"].encode()
+    saved = get_setting(conn, "asset_secret")
+    if saved:
+        return saved.encode()
     key = Fernet.generate_key().decode()
-    conn.execute(
-        "INSERT INTO settings(key,value) VALUES('asset_secret',?)"
-        " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (key,),
-    )
+    set_setting(conn, "asset_secret", key)
     conn.commit()
     return key.encode()
 

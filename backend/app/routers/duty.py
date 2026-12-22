@@ -143,12 +143,20 @@ def save_week(
         raise HTTPException(status_code=400, detail="所选人员不存在或已停用")
     note = (payload.get("note") or "").strip()
     ws = start.isoformat()
-    conn.execute(
-        "INSERT INTO duty_weeks(week_start, staff_ids, note, created_by, created_at)"
-        " VALUES(?,?,?,?,?) ON CONFLICT(week_start) DO UPDATE SET"
-        " staff_ids = excluded.staff_ids, note = excluded.note",
-        (ws, json.dumps(ids), note, staff["id"], now()),
-    )
+    exists = conn.execute(
+        "SELECT id FROM duty_weeks WHERE week_start = ?", (ws,)
+    ).fetchone()
+    if exists:
+        conn.execute(
+            "UPDATE duty_weeks SET staff_ids = ?, note = ? WHERE week_start = ?",
+            (json.dumps(ids), note, ws),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO duty_weeks(week_start, staff_ids, note, created_by, created_at)"
+            " VALUES(?,?,?,?,?)",
+            (ws, json.dumps(ids), note, staff["id"], now()),
+        )
     conn.commit()
     return {"ok": True}
 

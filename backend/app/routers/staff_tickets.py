@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 
 from .. import mailer
-from ..db import get_db, now
+from ..db import get_db, get_settings_by_prefix, now
 from ..media import (
     MAX_IMAGE_BYTES,
     MAX_SELF_PHOTOS,
@@ -130,10 +130,18 @@ def stats_overview(
         (week,),
     ).fetchone()[0]
 
-    avg_hours = conn.execute(
-        "SELECT AVG((julianday(finished_at) - julianday(created_at)) * 24)"
-        " FROM tickets WHERE finished_at IS NOT NULL"
-    ).fetchone()[0]
+    dur_rows = conn.execute(
+        "SELECT created_at, finished_at FROM tickets WHERE finished_at IS NOT NULL AND finished_at != ''"
+    ).fetchall()
+    durs = []
+    for dr in dur_rows:
+        try:
+            t0 = datetime.strptime(str(dr["created_at"])[:19], "%Y-%m-%d %H:%M:%S")
+            t1 = datetime.strptime(str(dr["finished_at"])[:19], "%Y-%m-%d %H:%M:%S")
+            durs.append((t1 - t0).total_seconds() / 3600.0)
+        except (TypeError, ValueError):
+            continue
+    avg_hours = (sum(durs) / len(durs)) if durs else 0
 
     rating = conn.execute(
         "SELECT AVG(rating), COUNT(rating) FROM tickets WHERE rating IS NOT NULL"
@@ -396,12 +404,7 @@ def board_data(
     staff: dict = Depends(current_staff),
 ):
     """报障大屏数据：待受理、超时预警、今日统计与今日值班。"""
-    settings = {
-        r["key"]: r["value"]
-        for r in conn.execute(
-            "SELECT key, value FROM settings WHERE key LIKE 'sla_%'"
-        )
-    }
+    settings = get_settings_by_prefix(conn, ("sla_",))
     try:
         sla_pending = int(settings.get("sla_pending_minutes", 15))
     except ValueError:

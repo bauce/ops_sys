@@ -1,10 +1,13 @@
-"""数据库连接与初始化（SQLite）。"""
+"""数据库连接、多引擎兼容层与初始化（支持 SQLite / MySQL / MariaDB / PostgreSQL）。"""
 import hashlib
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime
 from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import parse_qs, unquote, urlparse
 
 
 def hash_password(password: str, salt: str) -> str:
@@ -12,9 +15,29 @@ def hash_password(password: str, salt: str) -> str:
         "sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000
     ).hex()
 
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 DB_PATH = os.environ.get("OPS_DB", str(DATA_DIR / "ops.db"))
+
+DB_ENGINES = ("sqlite", "mysql", "mariadb", "postgresql")
+ENGINE_ALIASES = {
+    "sqlite": "sqlite",
+    "sqlite3": "sqlite",
+    "mysql": "mysql",
+    "mariadb": "mariadb",
+    "postgres": "postgresql",
+    "postgresql": "postgresql",
+    "pgsql": "postgresql",
+    "pg": "postgresql",
+}
+DEFAULT_DB_PORTS = {"mysql": 3306, "mariadb": 3306, "postgresql": 5432}
+AUTOINCREMENT_TABLES = {
+    "staff", "reporters", "rooms", "tickets", "ticket_logs",
+    "material_categories", "materials", "stock_logs", "ticket_materials",
+    "fault_types", "devices", "transfers", "assets",
+    "duty_weeks", "duty_adjustments", "custom_roles",
+}
 
 DEFAULT_FAULT_TYPES = [
     "网络无法访问",
@@ -111,255 +134,469 @@ DEFAULT_CATEGORIES = [
     ("其它", "QT", 3),
 ]
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS staff (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    username TEXT NOT NULL UNIQUE,
-    name TEXT NOT NULL,
-    role TEXT NOT NULL CHECK (role IN ('admin', 'dispatcher', 'engineer')),
-    roles TEXT DEFAULT '',
-    phone TEXT DEFAULT '',
-    email TEXT DEFAULT '',
-    pwd_hash TEXT NOT NULL,
-    pwd_salt TEXT NOT NULL,
-    active INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL
-);
+_INSERT_RE = re.compile(r"^\s*INSERT\s+INTO\s+`?([a-zA-Z_][a-zA-Z0-9_]*)`?", re.I)
 
-CREATE TABLE IF NOT EXISTS sessions (
-    token_hash TEXT PRIMARY KEY,
-    staff_id INTEGER NOT NULL REFERENCES staff(id) ON DELETE CASCADE,
-    created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL
-);
 
-CREATE TABLE IF NOT EXISTS reporters (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    token_hash TEXT NOT NULL UNIQUE,
-    name TEXT DEFAULT '',
-    phone TEXT DEFAULT '',
-    created_at TEXT NOT NULL,
-    last_seen TEXT NOT NULL
-);
+def config_file_path() -> Path:
+    custom = os.environ.get("OPS_DB_CONFIG", "").strip()
+    if custom:
+        return Path(custom)
+    return DATA_DIR / "db_config.json"
 
-CREATE TABLE IF NOT EXISTS rooms (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    building TEXT NOT NULL,
-    floor TEXT NOT NULL,
-    room_no TEXT NOT NULL,
-    name TEXT DEFAULT '',
-    qr_code TEXT NOT NULL UNIQUE,
-    note TEXT DEFAULT '',
-    active INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL
-);
 
-CREATE TABLE IF NOT EXISTS tickets (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    code TEXT NOT NULL UNIQUE,
-    room_id INTEGER REFERENCES rooms(id),
-    location TEXT NOT NULL,
-    device TEXT NOT NULL,
-    fault_type TEXT NOT NULL,
-    description TEXT DEFAULT '',
-    contact_name TEXT NOT NULL,
-    contact_phone TEXT NOT NULL,
-    expect_time TEXT DEFAULT '',
-    source TEXT DEFAULT 'qr',
-    photos TEXT DEFAULT '[]',
-    videos TEXT DEFAULT '[]',
-    asset_id INTEGER REFERENCES assets(id),
-    reporter_id INTEGER REFERENCES reporters(id),
-    status TEXT NOT NULL DEFAULT 'pending',
-    dispatcher_id INTEGER REFERENCES staff(id),
-    assignee_id INTEGER REFERENCES staff(id),
-    accepted_at TEXT,
-    started_at TEXT,
-    finished_at TEXT,
-    confirm_at TEXT,
-    rating INTEGER,
-    confirm_comment TEXT DEFAULT '',
-    signature TEXT DEFAULT '',
-    fault_cause TEXT DEFAULT '',
-    solve_note TEXT DEFAULT '',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status);
-CREATE INDEX IF NOT EXISTS idx_tickets_reporter ON tickets(reporter_id);
-CREATE INDEX IF NOT EXISTS idx_tickets_room ON tickets(room_id);
-CREATE INDEX IF NOT EXISTS idx_tickets_assignee ON tickets(assignee_id);
-CREATE INDEX IF NOT EXISTS idx_tickets_phone ON tickets(contact_phone);
-CREATE INDEX IF NOT EXISTS idx_tickets_asset ON tickets(asset_id);
+def _default_sqlite_path() -> str:
+    return os.environ.get("OPS_DB", str(DATA_DIR / "ops.db"))
 
-CREATE TABLE IF NOT EXISTS ticket_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
-    actor TEXT NOT NULL,
-    action TEXT NOT NULL,
-    note TEXT DEFAULT '',
-    created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_logs_ticket ON ticket_logs(ticket_id);
 
-CREATE TABLE IF NOT EXISTS material_categories (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL UNIQUE,
-    prefix TEXT NOT NULL UNIQUE,
-    sort INTEGER NOT NULL DEFAULT 0,
-    active INTEGER NOT NULL DEFAULT 1
-);
+def _truthy(val: Any) -> bool:
+    return str(val or "").strip().lower() in ("1", "true", "yes", "on", "require", "required")
 
-CREATE TABLE IF NOT EXISTS materials (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    code TEXT NOT NULL UNIQUE,
-    name TEXT NOT NULL,
-    category TEXT DEFAULT '',
-    category_id INTEGER REFERENCES material_categories(id),
-    spec TEXT DEFAULT '',
-    unit TEXT DEFAULT '个',
-    stock REAL NOT NULL DEFAULT 0,
-    warn_stock REAL NOT NULL DEFAULT 0,
-    location TEXT DEFAULT '',
-    unit_price REAL DEFAULT 0,
-    remark TEXT DEFAULT '',
-    active INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
 
-CREATE TABLE IF NOT EXISTS stock_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    material_id INTEGER NOT NULL REFERENCES materials(id),
-    kind TEXT NOT NULL CHECK (kind IN ('in', 'out', 'adjust')),
-    qty REAL NOT NULL,
-    before_stock REAL NOT NULL,
-    after_stock REAL NOT NULL,
-    ticket_id INTEGER REFERENCES tickets(id),
-    operator TEXT NOT NULL,
-    note TEXT DEFAULT '',
-    created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_stock_material ON stock_logs(material_id);
+def dialect_for(engine: str) -> str:
+    eng = ENGINE_ALIASES.get(str(engine or "sqlite").strip().lower(), "sqlite")
+    if eng in ("mysql", "mariadb"):
+        return "mysql"
+    if eng == "postgresql":
+        return "postgresql"
+    return "sqlite"
 
-CREATE TABLE IF NOT EXISTS ticket_materials (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
-    material_id INTEGER NOT NULL REFERENCES materials(id),
-    material_name TEXT NOT NULL,
-    spec TEXT DEFAULT '',
-    unit TEXT DEFAULT '',
-    qty REAL NOT NULL,
-    created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_tm_ticket ON ticket_materials(ticket_id);
 
-CREATE TABLE IF NOT EXISTS fault_types (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL UNIQUE,
-    sort INTEGER NOT NULL DEFAULT 0,
-    active INTEGER NOT NULL DEFAULT 1
-);
+def parse_db_url(url: str) -> dict:
+    raw = (url or "").strip()
+    if not raw:
+        raise ValueError("数据库连接地址不能为空")
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "").split("+", 1)[0].lower()
+    if scheme not in ENGINE_ALIASES:
+        raise ValueError(f"不支持的数据库协议：{scheme}")
+    engine = ENGINE_ALIASES[scheme]
+    if engine == "sqlite":
+        path = parsed.path or ""
+        if raw.startswith("sqlite:////"):
+            path = "/" + path.lstrip("/")
+        elif raw.startswith("sqlite:///"):
+            path = path[1:] if (len(path) >= 3 and path[2] == ":") else path
+        if not path:
+            path = _default_sqlite_path()
+        return {
+            "engine": "sqlite",
+            "path": unquote(path),
+            "host": "",
+            "port": 0,
+            "user": "",
+            "password": "",
+            "database": "",
+            "ssl": False,
+            "charset": "utf8mb4",
+        }
+    qs = parse_qs(parsed.query)
+    ssl_flag = False
+    for k in ("ssl", "sslmode"):
+        if k in qs and qs[k]:
+            v = qs[k][0].strip().lower()
+            if v in ("1", "true", "yes", "require", "verify-ca", "verify-full"):
+                ssl_flag = True
+    charset = (qs.get("charset") or ["utf8mb4"])[0] or "utf8mb4"
+    return {
+        "engine": engine,
+        "path": "",
+        "host": parsed.hostname or "",
+        "port": parsed.port or DEFAULT_DB_PORTS[engine],
+        "user": unquote(parsed.username or ""),
+        "password": unquote(parsed.password or ""),
+        "database": unquote((parsed.path or "").lstrip("/")),
+        "ssl": ssl_flag,
+        "charset": charset,
+    }
 
-CREATE TABLE IF NOT EXISTS devices (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL UNIQUE,
-    sort INTEGER NOT NULL DEFAULT 0,
-    active INTEGER NOT NULL DEFAULT 1,
-    common_faults TEXT DEFAULT '[]',
-    default_fault_type TEXT DEFAULT ''
-);
 
-CREATE TABLE IF NOT EXISTS transfers (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
-    from_staff_id INTEGER NOT NULL REFERENCES staff(id),
-    to_staff_id INTEGER NOT NULL REFERENCES staff(id),
-    status TEXT NOT NULL DEFAULT 'pending',
-    note TEXT DEFAULT '',
-    created_at TEXT NOT NULL,
-    resolved_at TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_transfers_ticket ON transfers(ticket_id);
-CREATE INDEX IF NOT EXISTS idx_transfers_to ON transfers(to_staff_id, status);
+def load_db_config() -> dict:
+    cfg_path = config_file_path()
+    if cfg_path.is_file():
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                eng = ENGINE_ALIASES.get(str(data.get("engine") or "sqlite").strip().lower(), "sqlite")
+                if eng == "sqlite":
+                    return {
+                        "engine": "sqlite",
+                        "path": str(data.get("path") or _default_sqlite_path()),
+                        "host": "",
+                        "port": 0,
+                        "user": "",
+                        "password": "",
+                        "database": "",
+                        "ssl": False,
+                        "charset": "utf8mb4",
+                        "source": "file",
+                    }
+                return {
+                    "engine": eng,
+                    "path": "",
+                    "host": str(data.get("host") or ""),
+                    "port": int(data.get("port") or DEFAULT_DB_PORTS[eng]),
+                    "user": str(data.get("user") or ""),
+                    "password": str(data.get("password") or ""),
+                    "database": str(data.get("database") or ""),
+                    "ssl": _truthy(data.get("ssl")),
+                    "charset": str(data.get("charset") or "utf8mb4"),
+                    "source": "file",
+                }
+        except Exception:
+            pass
 
-CREATE TABLE IF NOT EXISTS assets (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    code TEXT NOT NULL UNIQUE,
-    name TEXT NOT NULL,
-    category TEXT DEFAULT '',
-    brand_model TEXT DEFAULT '',
-    serial_no TEXT DEFAULT '',
-    room_id INTEGER REFERENCES rooms(id),
-    location TEXT DEFAULT '',
-    rack_position TEXT DEFAULT '',
-    install_date TEXT DEFAULT '',
-    status TEXT DEFAULT '在用',
-    network TEXT DEFAULT '',
-    mgmt_address TEXT DEFAULT '',
-    mgmt_user TEXT DEFAULT '',
-    mgmt_password TEXT DEFAULT '',
-    mgmt_port TEXT DEFAULT '',
-    owner TEXT DEFAULT '',
-    vendor TEXT DEFAULT '',
-    warranty_until TEXT DEFAULT '',
-    note TEXT DEFAULT '',
-    active INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_assets_category ON assets(category);
-CREATE INDEX IF NOT EXISTS idx_assets_room ON assets(room_id);
+    env_url = os.environ.get("OPS_DB_URL", "").strip()
+    if env_url:
+        cfg = parse_db_url(env_url)
+        cfg["source"] = "env"
+        return cfg
 
-CREATE TABLE IF NOT EXISTS duty_weeks (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    week_start TEXT NOT NULL UNIQUE,
-    staff_ids TEXT NOT NULL DEFAULT '[]',
-    note TEXT DEFAULT '',
-    created_by INTEGER REFERENCES staff(id),
-    created_at TEXT NOT NULL
-);
+    env_type = os.environ.get("OPS_DB_TYPE", "").strip().lower()
+    env_host = os.environ.get("OPS_DB_HOST", "").strip()
+    if (env_type and ENGINE_ALIASES.get(env_type, "sqlite") != "sqlite") or env_host:
+        eng = ENGINE_ALIASES.get(env_type or "mysql", "mysql")
+        if eng == "sqlite":
+            eng = "mysql"
+        port_raw = os.environ.get("OPS_DB_PORT", "").strip()
+        return {
+            "engine": eng,
+            "path": "",
+            "host": env_host,
+            "port": int(port_raw) if port_raw.isdigit() else DEFAULT_DB_PORTS[eng],
+            "user": os.environ.get("OPS_DB_USER", "").strip(),
+            "password": os.environ.get("OPS_DB_PASSWORD", ""),
+            "database": os.environ.get("OPS_DB_NAME", "").strip(),
+            "ssl": _truthy(os.environ.get("OPS_DB_SSL", "")),
+            "charset": "utf8mb4",
+            "source": "env",
+        }
 
-CREATE TABLE IF NOT EXISTS duty_adjustments (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    week_start TEXT NOT NULL,
-    adjust_date TEXT NOT NULL,
-    start_time TEXT NOT NULL,
-    end_time TEXT NOT NULL,
-    staff_ids TEXT NOT NULL DEFAULT '[]',
-    note TEXT DEFAULT '',
-    created_by INTEGER REFERENCES staff(id),
-    created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_adjust_week ON duty_adjustments(week_start);
-CREATE INDEX IF NOT EXISTS idx_adjust_date ON duty_adjustments(adjust_date);
+    return {
+        "engine": "sqlite",
+        "path": _default_sqlite_path(),
+        "host": "",
+        "port": 0,
+        "user": "",
+        "password": "",
+        "database": "",
+        "ssl": False,
+        "charset": "utf8mb4",
+        "source": "env" if os.environ.get("OPS_DB") else "default",
+    }
 
-CREATE TABLE IF NOT EXISTS custom_roles (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL UNIQUE,
-    permissions TEXT DEFAULT '',
-    active INTEGER DEFAULT 1,
-    created_at TEXT NOT NULL
-);
 
-CREATE TABLE IF NOT EXISTS settings (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-"""
+def normalize_db_config(raw: dict, existing: Optional[dict] = None) -> dict:
+    raw_eng = str(raw.get("engine") or "sqlite").strip().lower()
+    if raw_eng not in ENGINE_ALIASES:
+        raise ValueError("数据库类型不支持，仅支持 SQLite / MySQL / MariaDB / PostgreSQL")
+    engine = ENGINE_ALIASES[raw_eng]
+    if engine == "sqlite":
+        path = str(raw.get("path") or "").strip() or _default_sqlite_path()
+        return {
+            "engine": "sqlite",
+            "path": path,
+            "host": "",
+            "port": 0,
+            "user": "",
+            "password": "",
+            "database": "",
+            "ssl": False,
+            "charset": "utf8mb4",
+        }
+    host = str(raw.get("host") or "").strip()
+    user = str(raw.get("user") or "").strip()
+    database = str(raw.get("database") or "").strip()
+    if not host:
+        raise ValueError("请填写数据库主机地址")
+    if not database:
+        raise ValueError("请填写数据库名称")
+    if not user:
+        raise ValueError("请填写数据库用户名")
+    port_raw = raw.get("port")
+    if port_raw in (None, ""):
+        port = DEFAULT_DB_PORTS[engine]
+    else:
+        try:
+            port = int(port_raw)
+        except (TypeError, ValueError):
+            raise ValueError("数据库端口必须是数字")
+        if not (1 <= port <= 65535):
+            raise ValueError("数据库端口范围应为 1 ~ 65535")
+    password = str(raw.get("password") or "")
+    if not password and existing and existing.get("engine") == engine:
+        if existing.get("host") == host and existing.get("user") == user:
+            password = str(existing.get("password") or "")
+    charset = str(raw.get("charset") or "utf8mb4").strip() or "utf8mb4"
+    return {
+        "engine": engine,
+        "path": "",
+        "host": host,
+        "port": port,
+        "user": user,
+        "password": password,
+        "database": database,
+        "ssl": _truthy(raw.get("ssl")),
+        "charset": charset,
+    }
+
+
+def save_db_config(cfg: dict) -> dict:
+    clean = {k: v for k, v in cfg.items() if k != "source"}
+    path = config_file_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return load_db_config()
+
+
+def reset_db_config() -> dict:
+    path = config_file_path()
+    if path.exists():
+        path.unlink()
+    return load_db_config()
+
+
+def public_db_config(cfg: dict) -> dict:
+    eng = cfg.get("engine", "sqlite")
+    if eng == "sqlite":
+        summary = f"SQLite · {cfg.get('path') or _default_sqlite_path()}"
+    else:
+        label = {"mysql": "MySQL", "mariadb": "MariaDB", "postgresql": "PostgreSQL"}.get(eng, eng)
+        summary = f"{label} · {cfg.get('host')}:{cfg.get('port')}/{cfg.get('database')}"
+    return {
+        "engine": eng,
+        "path": cfg.get("path", ""),
+        "host": cfg.get("host", ""),
+        "port": cfg.get("port", 0) or DEFAULT_DB_PORTS.get(eng, 0),
+        "user": cfg.get("user", ""),
+        "database": cfg.get("database", ""),
+        "ssl": bool(cfg.get("ssl", False)),
+        "charset": cfg.get("charset", "utf8mb4"),
+        "password_set": bool(cfg.get("password")),
+        "source": cfg.get("source", "default"),
+        "summary": summary,
+    }
+
+
+def available_drivers() -> dict:
+    has_mysql = False
+    has_pg = False
+    try:
+        import pymysql  # noqa: F401
+        has_mysql = True
+    except ImportError:
+        pass
+    try:
+        import psycopg2  # noqa: F401
+        has_pg = True
+    except ImportError:
+        pass
+    return {
+        "sqlite": True,
+        "mysql": has_mysql,
+        "mariadb": has_mysql,
+        "postgresql": has_pg,
+    }
+
+
+class CompatRow(dict):
+    """同时支持 row['col'] 与 row[0] 访问的行对象，兼容 sqlite3.Row。"""
+
+    def __init__(self, columns, values):
+        self._values = tuple(values)
+        super().__init__(zip(columns, self._values))
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self._values[key]
+        return super().__getitem__(key)
+
+
+def translate_sql(sql: str, dialect: str, has_params: bool = True) -> str:
+    """将 SQLite 风格占位符 `?` 转换为 MySQL/PostgreSQL `%s`，并正确转义字面 `%`。"""
+    if dialect == "sqlite" or not has_params:
+        return sql
+    out = []
+    in_single = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            out.append(ch)
+            if in_single and i + 1 < n and sql[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            in_single = not in_single
+        elif ch == "%":
+            out.append("%%")
+        elif ch == "?" and not in_single:
+            out.append("%s")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class CompatCursor:
+    def __init__(self, raw_cursor, dialect: str, forced_lastrowid: Any = None):
+        self._raw = raw_cursor
+        self._dialect = dialect
+        self._forced_lastrowid = forced_lastrowid
+        self._cols = [d[0] for d in raw_cursor.description] if getattr(raw_cursor, "description", None) else None
+
+    @property
+    def lastrowid(self):
+        if self._forced_lastrowid is not None:
+            return self._forced_lastrowid
+        return getattr(self._raw, "lastrowid", None)
+
+    @property
+    def rowcount(self):
+        return getattr(self._raw, "rowcount", -1)
+
+    def _wrap(self, row):
+        if row is None:
+            return None
+        if self._dialect == "sqlite":
+            return row
+        if isinstance(row, CompatRow):
+            return row
+        return CompatRow(self._cols or [], row)
+
+    def fetchone(self):
+        if self._forced_lastrowid is not None:
+            return None
+        return self._wrap(self._raw.fetchone())
+
+    def fetchall(self):
+        if self._forced_lastrowid is not None:
+            return []
+        return [self._wrap(r) for r in self._raw.fetchall()]
+
+    def __iter__(self):
+        if self._forced_lastrowid is not None:
+            return
+        while True:
+            row = self.fetchone()
+            if row is None:
+                break
+            yield row
+
+
+class CompatConnection:
+    def __init__(self, raw_conn, engine: str, dialect: str):
+        self._raw = raw_conn
+        self.engine = engine
+        self.dialect = dialect
+
+    def execute(self, sql: str, params=()) -> CompatCursor:
+        if self.dialect == "sqlite":
+            return CompatCursor(self._raw.execute(sql, params), "sqlite")
+
+        has_params = bool(params)
+        q = translate_sql(sql, self.dialect, has_params=has_params)
+        forced_id = None
+        append_returning = False
+        if self.dialect == "postgresql":
+            m = _INSERT_RE.match(q)
+            if m and m.group(1).lower() in AUTOINCREMENT_TABLES and "RETURNING" not in q.upper():
+                q = q.rstrip().rstrip(";") + " RETURNING id"
+                append_returning = True
+
+        cur = self._raw.cursor()
+        if has_params:
+            cur.execute(q, tuple(params))
+        else:
+            cur.execute(q)
+        if append_returning:
+            row = cur.fetchone()
+            forced_id = row[0] if row else None
+        return CompatCursor(cur, self.dialect, forced_lastrowid=forced_id)
+
+    def commit(self) -> None:
+        self._raw.commit()
+
+    def rollback(self) -> None:
+        self._raw.rollback()
+
+    def close(self) -> None:
+        self._raw.close()
 
 
 def now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def connect() -> sqlite3.Connection:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=15, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
-    return conn
+def connect(cfg: Optional[dict] = None) -> CompatConnection:
+    cfg = cfg or load_db_config()
+    eng = ENGINE_ALIASES.get(str(cfg.get("engine") or "sqlite").strip().lower(), "sqlite")
+    dialect = dialect_for(eng)
+
+    if dialect == "sqlite":
+        path = Path(cfg.get("path") or _default_sqlite_path())
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = sqlite3.connect(str(path), timeout=15, check_same_thread=False)
+        raw.row_factory = sqlite3.Row
+        raw.execute("PRAGMA foreign_keys = ON")
+        raw.execute("PRAGMA journal_mode = WAL")
+        return CompatConnection(raw, "sqlite", "sqlite")
+
+    if dialect == "mysql":
+        try:
+            import pymysql
+        except ImportError as exc:
+            raise RuntimeError("未安装 MySQL/MariaDB 驱动 PyMySQL，请执行 pip install PyMySQL") from exc
+        kwargs = {
+            "host": cfg["host"],
+            "port": int(cfg.get("port") or DEFAULT_DB_PORTS[eng]),
+            "user": cfg["user"],
+            "password": cfg.get("password") or "",
+            "database": cfg["database"],
+            "charset": cfg.get("charset") or "utf8mb4",
+            "connect_timeout": 8,
+            "autocommit": False,
+        }
+        if cfg.get("ssl"):
+            kwargs["ssl"] = {}
+        raw = pymysql.connect(**kwargs)
+        return CompatConnection(raw, eng, "mysql")
+
+    try:
+        import psycopg2
+    except ImportError as exc:
+        raise RuntimeError("未安装 PostgreSQL 驱动 psycopg2-binary，请执行 pip install psycopg2-binary") from exc
+    kwargs = {
+        "host": cfg["host"],
+        "port": int(cfg.get("port") or DEFAULT_DB_PORTS["postgresql"]),
+        "user": cfg["user"],
+        "password": cfg.get("password") or "",
+        "dbname": cfg["database"],
+        "connect_timeout": 8,
+    }
+    if cfg.get("ssl"):
+        kwargs["sslmode"] = "require"
+    raw = psycopg2.connect(**kwargs)
+    return CompatConnection(raw, "postgresql", "postgresql")
+
+
+def test_connection(cfg: dict) -> dict:
+    conn = connect(cfg)
+    try:
+        conn.execute("SELECT 1")
+        if conn.dialect == "sqlite":
+            ver = conn.execute("SELECT sqlite_version()").fetchone()[0]
+        elif conn.dialect == "mysql":
+            ver = conn.execute("SELECT VERSION()").fetchone()[0]
+        else:
+            ver = conn.execute("SELECT version()").fetchone()[0]
+        return {"ok": True, "engine": conn.engine, "version": str(ver)}
+    finally:
+        conn.close()
 
 
 def get_db():
@@ -370,7 +607,746 @@ def get_db():
         conn.close()
 
 
-def next_material_code(conn: sqlite3.Connection, prefix: str) -> str:
+# ---------------- 跨引擎 settings 读写助手 ----------------
+
+def _key_col(conn: CompatConnection) -> str:
+    return "`key`" if getattr(conn, "dialect", "sqlite") == "mysql" else "key"
+
+
+def get_setting(conn: CompatConnection, key: str, default: str = "") -> str:
+    kc = _key_col(conn)
+    row = conn.execute(f"SELECT value FROM settings WHERE {kc} = ?", (key,)).fetchone()
+    if row is None or row["value"] is None:
+        return default
+    return str(row["value"])
+
+
+def setting_exists(conn: CompatConnection, key: str) -> bool:
+    kc = _key_col(conn)
+    return conn.execute(f"SELECT 1 FROM settings WHERE {kc} = ?", (key,)).fetchone() is not None
+
+
+def set_setting(conn: CompatConnection, key: str, value: str) -> None:
+    kc = _key_col(conn)
+    if setting_exists(conn, key):
+        conn.execute(f"UPDATE settings SET value = ? WHERE {kc} = ?", (str(value), key))
+    else:
+        conn.execute(f"INSERT INTO settings({kc}, value) VALUES(?, ?)", (key, str(value)))
+
+
+def init_setting(conn: CompatConnection, key: str, value: str) -> None:
+    kc = _key_col(conn)
+    if not setting_exists(conn, key):
+        conn.execute(f"INSERT INTO settings({kc}, value) VALUES(?, ?)", (key, str(value)))
+
+
+def delete_setting(conn: CompatConnection, key: str) -> None:
+    kc = _key_col(conn)
+    conn.execute(f"DELETE FROM settings WHERE {kc} = ?", (key,))
+
+
+def get_settings_by_prefix(conn: CompatConnection, prefixes) -> dict:
+    kc = _key_col(conn)
+    conds = " OR ".join(f"{kc} LIKE ?" for _ in prefixes)
+    params = [f"{p}%" for p in prefixes]
+    rows = conn.execute(f"SELECT {kc} AS k, value FROM settings WHERE {conds}", params).fetchall()
+    return {r["k"]: r["value"] for r in rows}
+
+
+# ---------------- 多引擎 DDL 与迁移 ----------------
+
+def _schema_statements(dialect: str) -> list:
+    if dialect == "mysql":
+        return [
+            """CREATE TABLE IF NOT EXISTS staff (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                username VARCHAR(191) NOT NULL UNIQUE,
+                name VARCHAR(191) NOT NULL,
+                role VARCHAR(32) NOT NULL,
+                roles VARCHAR(255) DEFAULT '',
+                custom_role_ids VARCHAR(255) DEFAULT '',
+                phone VARCHAR(64) DEFAULT '',
+                email VARCHAR(191) DEFAULT '',
+                pwd_hash VARCHAR(255) NOT NULL,
+                pwd_salt VARCHAR(255) NOT NULL,
+                active INT NOT NULL DEFAULT 1,
+                created_at VARCHAR(32) NOT NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+            """CREATE TABLE IF NOT EXISTS sessions (
+                token_hash VARCHAR(191) PRIMARY KEY,
+                staff_id INT NOT NULL,
+                created_at VARCHAR(32) NOT NULL,
+                expires_at VARCHAR(32) NOT NULL,
+                FOREIGN KEY (staff_id) REFERENCES staff(id) ON DELETE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+            """CREATE TABLE IF NOT EXISTS reporters (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                token_hash VARCHAR(191) NOT NULL UNIQUE,
+                name VARCHAR(191) DEFAULT '',
+                phone VARCHAR(64) DEFAULT '',
+                created_at VARCHAR(32) NOT NULL,
+                last_seen VARCHAR(32) NOT NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+            """CREATE TABLE IF NOT EXISTS rooms (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                building VARCHAR(100) NOT NULL,
+                floor VARCHAR(50) NOT NULL,
+                room_no VARCHAR(64) NOT NULL,
+                name VARCHAR(191) DEFAULT '',
+                qr_code VARCHAR(191) NOT NULL UNIQUE,
+                note LONGTEXT,
+                importance VARCHAR(32) DEFAULT '普通',
+                active INT NOT NULL DEFAULT 1,
+                created_at VARCHAR(32) NOT NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+            """CREATE TABLE IF NOT EXISTS assets (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                code VARCHAR(191) NOT NULL UNIQUE,
+                name VARCHAR(255) NOT NULL,
+                category VARCHAR(100) DEFAULT '',
+                brand_model VARCHAR(255) DEFAULT '',
+                serial_no VARCHAR(191) DEFAULT '',
+                room_id INT NULL,
+                location VARCHAR(255) DEFAULT '',
+                rack_position VARCHAR(191) DEFAULT '',
+                install_date VARCHAR(32) DEFAULT '',
+                status VARCHAR(32) DEFAULT '在用',
+                network VARCHAR(255) DEFAULT '',
+                mgmt_address VARCHAR(255) DEFAULT '',
+                mgmt_user VARCHAR(191) DEFAULT '',
+                mgmt_password LONGTEXT,
+                mgmt_port VARCHAR(32) DEFAULT '',
+                owner VARCHAR(100) DEFAULT '',
+                vendor VARCHAR(191) DEFAULT '',
+                warranty_until VARCHAR(32) DEFAULT '',
+                note LONGTEXT,
+                active INT NOT NULL DEFAULT 1,
+                created_at VARCHAR(32) NOT NULL,
+                updated_at VARCHAR(32) NOT NULL,
+                INDEX idx_assets_category (category),
+                INDEX idx_assets_room (room_id),
+                FOREIGN KEY (room_id) REFERENCES rooms(id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+            """CREATE TABLE IF NOT EXISTS tickets (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                code VARCHAR(191) NOT NULL UNIQUE,
+                room_id INT NULL,
+                location VARCHAR(255) NOT NULL,
+                device VARCHAR(255) NOT NULL,
+                fault_type VARCHAR(100) NOT NULL,
+                description LONGTEXT,
+                contact_name VARCHAR(100) NOT NULL,
+                contact_phone VARCHAR(64) NOT NULL,
+                expect_time VARCHAR(100) DEFAULT '',
+                source VARCHAR(32) DEFAULT 'qr',
+                photos LONGTEXT,
+                videos LONGTEXT,
+                asset_id INT NULL,
+                reporter_id INT NULL,
+                status VARCHAR(32) NOT NULL DEFAULT 'pending',
+                dispatcher_id INT NULL,
+                assignee_id INT NULL,
+                accepted_at VARCHAR(32) NULL,
+                started_at VARCHAR(32) NULL,
+                finished_at VARCHAR(32) NULL,
+                confirm_at VARCHAR(32) NULL,
+                rating INT NULL,
+                confirm_comment LONGTEXT,
+                signature LONGTEXT,
+                fault_cause LONGTEXT,
+                solve_note LONGTEXT,
+                created_at VARCHAR(32) NOT NULL,
+                updated_at VARCHAR(32) NOT NULL,
+                INDEX idx_tickets_status (status),
+                INDEX idx_tickets_reporter (reporter_id),
+                INDEX idx_tickets_room (room_id),
+                INDEX idx_tickets_assignee (assignee_id),
+                INDEX idx_tickets_phone (contact_phone),
+                INDEX idx_tickets_asset (asset_id),
+                FOREIGN KEY (room_id) REFERENCES rooms(id),
+                FOREIGN KEY (reporter_id) REFERENCES reporters(id),
+                FOREIGN KEY (dispatcher_id) REFERENCES staff(id),
+                FOREIGN KEY (assignee_id) REFERENCES staff(id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+            """CREATE TABLE IF NOT EXISTS ticket_logs (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                ticket_id INT NOT NULL,
+                actor VARCHAR(191) NOT NULL,
+                action VARCHAR(191) NOT NULL,
+                note LONGTEXT,
+                created_at VARCHAR(32) NOT NULL,
+                INDEX idx_logs_ticket (ticket_id),
+                FOREIGN KEY (ticket_id) REFERENCES tickets(id) ON DELETE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+            """CREATE TABLE IF NOT EXISTS material_categories (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                name VARCHAR(191) NOT NULL UNIQUE,
+                prefix VARCHAR(32) NOT NULL UNIQUE,
+                sort INT NOT NULL DEFAULT 0,
+                active INT NOT NULL DEFAULT 1
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+            """CREATE TABLE IF NOT EXISTS materials (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                code VARCHAR(191) NOT NULL UNIQUE,
+                name VARCHAR(255) NOT NULL,
+                category VARCHAR(100) DEFAULT '',
+                category_id INT NULL,
+                spec VARCHAR(255) DEFAULT '',
+                unit VARCHAR(32) DEFAULT '个',
+                measure_mode VARCHAR(32) DEFAULT 'quantity',
+                stock DOUBLE NOT NULL DEFAULT 0,
+                warn_stock DOUBLE NOT NULL DEFAULT 0,
+                location VARCHAR(255) DEFAULT '',
+                unit_price DOUBLE DEFAULT 0,
+                remark LONGTEXT,
+                active INT NOT NULL DEFAULT 1,
+                created_at VARCHAR(32) NOT NULL,
+                updated_at VARCHAR(32) NOT NULL,
+                FOREIGN KEY (category_id) REFERENCES material_categories(id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+            """CREATE TABLE IF NOT EXISTS stock_logs (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                material_id INT NOT NULL,
+                kind VARCHAR(16) NOT NULL,
+                qty DOUBLE NOT NULL,
+                before_stock DOUBLE NOT NULL,
+                after_stock DOUBLE NOT NULL,
+                ticket_id INT NULL,
+                operator VARCHAR(191) NOT NULL,
+                note LONGTEXT,
+                created_at VARCHAR(32) NOT NULL,
+                INDEX idx_stock_material (material_id),
+                FOREIGN KEY (material_id) REFERENCES materials(id),
+                FOREIGN KEY (ticket_id) REFERENCES tickets(id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+            """CREATE TABLE IF NOT EXISTS ticket_materials (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                ticket_id INT NOT NULL,
+                material_id INT NOT NULL,
+                material_name VARCHAR(255) NOT NULL,
+                spec VARCHAR(255) DEFAULT '',
+                unit VARCHAR(32) DEFAULT '',
+                qty DOUBLE NOT NULL,
+                created_at VARCHAR(32) NOT NULL,
+                INDEX idx_tm_ticket (ticket_id),
+                FOREIGN KEY (ticket_id) REFERENCES tickets(id) ON DELETE CASCADE,
+                FOREIGN KEY (material_id) REFERENCES materials(id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+            """CREATE TABLE IF NOT EXISTS fault_types (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                name VARCHAR(191) NOT NULL UNIQUE,
+                sort INT NOT NULL DEFAULT 0,
+                active INT NOT NULL DEFAULT 1
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+            """CREATE TABLE IF NOT EXISTS devices (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                name VARCHAR(191) NOT NULL UNIQUE,
+                sort INT NOT NULL DEFAULT 0,
+                active INT NOT NULL DEFAULT 1,
+                common_faults LONGTEXT,
+                default_fault_type VARCHAR(191) DEFAULT ''
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+            """CREATE TABLE IF NOT EXISTS transfers (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                ticket_id INT NOT NULL,
+                from_staff_id INT NOT NULL,
+                to_staff_id INT NOT NULL,
+                status VARCHAR(32) NOT NULL DEFAULT 'pending',
+                note LONGTEXT,
+                created_at VARCHAR(32) NOT NULL,
+                resolved_at VARCHAR(32) NULL,
+                INDEX idx_transfers_ticket (ticket_id),
+                INDEX idx_transfers_to (to_staff_id, status),
+                FOREIGN KEY (ticket_id) REFERENCES tickets(id) ON DELETE CASCADE,
+                FOREIGN KEY (from_staff_id) REFERENCES staff(id),
+                FOREIGN KEY (to_staff_id) REFERENCES staff(id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+            """CREATE TABLE IF NOT EXISTS duty_weeks (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                week_start VARCHAR(32) NOT NULL UNIQUE,
+                staff_ids LONGTEXT,
+                note LONGTEXT,
+                created_by INT NULL,
+                created_at VARCHAR(32) NOT NULL,
+                FOREIGN KEY (created_by) REFERENCES staff(id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+            """CREATE TABLE IF NOT EXISTS duty_adjustments (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                week_start VARCHAR(32) NOT NULL,
+                adjust_date VARCHAR(32) NOT NULL,
+                start_time VARCHAR(16) NOT NULL,
+                end_time VARCHAR(16) NOT NULL,
+                staff_ids LONGTEXT,
+                note LONGTEXT,
+                created_by INT NULL,
+                created_at VARCHAR(32) NOT NULL,
+                INDEX idx_adjust_week (week_start),
+                INDEX idx_adjust_date (adjust_date),
+                FOREIGN KEY (created_by) REFERENCES staff(id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+            """CREATE TABLE IF NOT EXISTS custom_roles (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                name VARCHAR(191) NOT NULL UNIQUE,
+                permissions LONGTEXT,
+                active INT DEFAULT 1,
+                created_at VARCHAR(32) NOT NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+            """CREATE TABLE IF NOT EXISTS settings (
+                `key` VARCHAR(120) PRIMARY KEY,
+                `value` LONGTEXT
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+        ]
+
+    if dialect == "postgresql":
+        return [
+            """CREATE TABLE IF NOT EXISTS staff (
+                id SERIAL PRIMARY KEY,
+                username TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('admin', 'dispatcher', 'engineer')),
+                roles TEXT DEFAULT '',
+                custom_role_ids TEXT DEFAULT '',
+                phone TEXT DEFAULT '',
+                email TEXT DEFAULT '',
+                pwd_hash TEXT NOT NULL,
+                pwd_salt TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            )""",
+            """CREATE TABLE IF NOT EXISTS sessions (
+                token_hash TEXT PRIMARY KEY,
+                staff_id INTEGER NOT NULL REFERENCES staff(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            )""",
+            """CREATE TABLE IF NOT EXISTS reporters (
+                id SERIAL PRIMARY KEY,
+                token_hash TEXT NOT NULL UNIQUE,
+                name TEXT DEFAULT '',
+                phone TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                last_seen TEXT NOT NULL
+            )""",
+            """CREATE TABLE IF NOT EXISTS rooms (
+                id SERIAL PRIMARY KEY,
+                building TEXT NOT NULL,
+                floor TEXT NOT NULL,
+                room_no TEXT NOT NULL,
+                name TEXT DEFAULT '',
+                qr_code TEXT NOT NULL UNIQUE,
+                note TEXT DEFAULT '',
+                importance TEXT DEFAULT '普通',
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            )""",
+            """CREATE TABLE IF NOT EXISTS assets (
+                id SERIAL PRIMARY KEY,
+                code TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                category TEXT DEFAULT '',
+                brand_model TEXT DEFAULT '',
+                serial_no TEXT DEFAULT '',
+                room_id INTEGER REFERENCES rooms(id),
+                location TEXT DEFAULT '',
+                rack_position TEXT DEFAULT '',
+                install_date TEXT DEFAULT '',
+                status TEXT DEFAULT '在用',
+                network TEXT DEFAULT '',
+                mgmt_address TEXT DEFAULT '',
+                mgmt_user TEXT DEFAULT '',
+                mgmt_password TEXT DEFAULT '',
+                mgmt_port TEXT DEFAULT '',
+                owner TEXT DEFAULT '',
+                vendor TEXT DEFAULT '',
+                warranty_until TEXT DEFAULT '',
+                note TEXT DEFAULT '',
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_assets_category ON assets(category)",
+            "CREATE INDEX IF NOT EXISTS idx_assets_room ON assets(room_id)",
+            """CREATE TABLE IF NOT EXISTS tickets (
+                id SERIAL PRIMARY KEY,
+                code TEXT NOT NULL UNIQUE,
+                room_id INTEGER REFERENCES rooms(id),
+                location TEXT NOT NULL,
+                device TEXT NOT NULL,
+                fault_type TEXT NOT NULL,
+                description TEXT DEFAULT '',
+                contact_name TEXT NOT NULL,
+                contact_phone TEXT NOT NULL,
+                expect_time TEXT DEFAULT '',
+                source TEXT DEFAULT 'qr',
+                photos TEXT DEFAULT '[]',
+                videos TEXT DEFAULT '[]',
+                asset_id INTEGER REFERENCES assets(id),
+                reporter_id INTEGER REFERENCES reporters(id),
+                status TEXT NOT NULL DEFAULT 'pending',
+                dispatcher_id INTEGER REFERENCES staff(id),
+                assignee_id INTEGER REFERENCES staff(id),
+                accepted_at TEXT,
+                started_at TEXT,
+                finished_at TEXT,
+                confirm_at TEXT,
+                rating INTEGER,
+                confirm_comment TEXT DEFAULT '',
+                signature TEXT DEFAULT '',
+                fault_cause TEXT DEFAULT '',
+                solve_note TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status)",
+            "CREATE INDEX IF NOT EXISTS idx_tickets_reporter ON tickets(reporter_id)",
+            "CREATE INDEX IF NOT EXISTS idx_tickets_room ON tickets(room_id)",
+            "CREATE INDEX IF NOT EXISTS idx_tickets_assignee ON tickets(assignee_id)",
+            "CREATE INDEX IF NOT EXISTS idx_tickets_phone ON tickets(contact_phone)",
+            "CREATE INDEX IF NOT EXISTS idx_tickets_asset ON tickets(asset_id)",
+            """CREATE TABLE IF NOT EXISTS ticket_logs (
+                id SERIAL PRIMARY KEY,
+                ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL,
+                note TEXT DEFAULT '',
+                created_at TEXT NOT NULL
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_logs_ticket ON ticket_logs(ticket_id)",
+            """CREATE TABLE IF NOT EXISTS material_categories (
+                id SERIAL PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                prefix TEXT NOT NULL UNIQUE,
+                sort INTEGER NOT NULL DEFAULT 0,
+                active INTEGER NOT NULL DEFAULT 1
+            )""",
+            """CREATE TABLE IF NOT EXISTS materials (
+                id SERIAL PRIMARY KEY,
+                code TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                category TEXT DEFAULT '',
+                category_id INTEGER REFERENCES material_categories(id),
+                spec TEXT DEFAULT '',
+                unit TEXT DEFAULT '个',
+                measure_mode TEXT DEFAULT 'quantity',
+                stock DOUBLE PRECISION NOT NULL DEFAULT 0,
+                warn_stock DOUBLE PRECISION NOT NULL DEFAULT 0,
+                location TEXT DEFAULT '',
+                unit_price DOUBLE PRECISION DEFAULT 0,
+                remark TEXT DEFAULT '',
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )""",
+            """CREATE TABLE IF NOT EXISTS stock_logs (
+                id SERIAL PRIMARY KEY,
+                material_id INTEGER NOT NULL REFERENCES materials(id),
+                kind TEXT NOT NULL CHECK (kind IN ('in', 'out', 'adjust')),
+                qty DOUBLE PRECISION NOT NULL,
+                before_stock DOUBLE PRECISION NOT NULL,
+                after_stock DOUBLE PRECISION NOT NULL,
+                ticket_id INTEGER REFERENCES tickets(id),
+                operator TEXT NOT NULL,
+                note TEXT DEFAULT '',
+                created_at TEXT NOT NULL
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_stock_material ON stock_logs(material_id)",
+            """CREATE TABLE IF NOT EXISTS ticket_materials (
+                id SERIAL PRIMARY KEY,
+                ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+                material_id INTEGER NOT NULL REFERENCES materials(id),
+                material_name TEXT NOT NULL,
+                spec TEXT DEFAULT '',
+                unit TEXT DEFAULT '',
+                qty DOUBLE PRECISION NOT NULL,
+                created_at TEXT NOT NULL
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_tm_ticket ON ticket_materials(ticket_id)",
+            """CREATE TABLE IF NOT EXISTS fault_types (
+                id SERIAL PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                sort INTEGER NOT NULL DEFAULT 0,
+                active INTEGER NOT NULL DEFAULT 1
+            )""",
+            """CREATE TABLE IF NOT EXISTS devices (
+                id SERIAL PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                sort INTEGER NOT NULL DEFAULT 0,
+                active INTEGER NOT NULL DEFAULT 1,
+                common_faults TEXT DEFAULT '[]',
+                default_fault_type TEXT DEFAULT ''
+            )""",
+            """CREATE TABLE IF NOT EXISTS transfers (
+                id SERIAL PRIMARY KEY,
+                ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+                from_staff_id INTEGER NOT NULL REFERENCES staff(id),
+                to_staff_id INTEGER NOT NULL REFERENCES staff(id),
+                status TEXT NOT NULL DEFAULT 'pending',
+                note TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                resolved_at TEXT
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_transfers_ticket ON transfers(ticket_id)",
+            "CREATE INDEX IF NOT EXISTS idx_transfers_to ON transfers(to_staff_id, status)",
+            """CREATE TABLE IF NOT EXISTS duty_weeks (
+                id SERIAL PRIMARY KEY,
+                week_start TEXT NOT NULL UNIQUE,
+                staff_ids TEXT NOT NULL DEFAULT '[]',
+                note TEXT DEFAULT '',
+                created_by INTEGER REFERENCES staff(id),
+                created_at TEXT NOT NULL
+            )""",
+            """CREATE TABLE IF NOT EXISTS duty_adjustments (
+                id SERIAL PRIMARY KEY,
+                week_start TEXT NOT NULL,
+                adjust_date TEXT NOT NULL,
+                start_time TEXT NOT NULL,
+                end_time TEXT NOT NULL,
+                staff_ids TEXT NOT NULL DEFAULT '[]',
+                note TEXT DEFAULT '',
+                created_by INTEGER REFERENCES staff(id),
+                created_at TEXT NOT NULL
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_adjust_week ON duty_adjustments(week_start)",
+            "CREATE INDEX IF NOT EXISTS idx_adjust_date ON duty_adjustments(adjust_date)",
+            """CREATE TABLE IF NOT EXISTS custom_roles (
+                id SERIAL PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                permissions TEXT DEFAULT '',
+                active INTEGER DEFAULT 1,
+                created_at TEXT NOT NULL
+            )""",
+            """CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )""",
+        ]
+
+    # SQLite
+    return [
+        """CREATE TABLE IF NOT EXISTS staff (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            role TEXT NOT NULL CHECK (role IN ('admin', 'dispatcher', 'engineer')),
+            roles TEXT DEFAULT '',
+            custom_role_ids TEXT DEFAULT '',
+            phone TEXT DEFAULT '',
+            email TEXT DEFAULT '',
+            pwd_hash TEXT NOT NULL,
+            pwd_salt TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        )""",
+        """CREATE TABLE IF NOT EXISTS sessions (
+            token_hash TEXT PRIMARY KEY,
+            staff_id INTEGER NOT NULL REFERENCES staff(id) ON DELETE CASCADE,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        )""",
+        """CREATE TABLE IF NOT EXISTS reporters (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            token_hash TEXT NOT NULL UNIQUE,
+            name TEXT DEFAULT '',
+            phone TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            last_seen TEXT NOT NULL
+        )""",
+        """CREATE TABLE IF NOT EXISTS rooms (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            building TEXT NOT NULL,
+            floor TEXT NOT NULL,
+            room_no TEXT NOT NULL,
+            name TEXT DEFAULT '',
+            qr_code TEXT NOT NULL UNIQUE,
+            note TEXT DEFAULT '',
+            importance TEXT DEFAULT '普通',
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        )""",
+        """CREATE TABLE IF NOT EXISTS assets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            category TEXT DEFAULT '',
+            brand_model TEXT DEFAULT '',
+            serial_no TEXT DEFAULT '',
+            room_id INTEGER REFERENCES rooms(id),
+            location TEXT DEFAULT '',
+            rack_position TEXT DEFAULT '',
+            install_date TEXT DEFAULT '',
+            status TEXT DEFAULT '在用',
+            network TEXT DEFAULT '',
+            mgmt_address TEXT DEFAULT '',
+            mgmt_user TEXT DEFAULT '',
+            mgmt_password TEXT DEFAULT '',
+            mgmt_port TEXT DEFAULT '',
+            owner TEXT DEFAULT '',
+            vendor TEXT DEFAULT '',
+            warranty_until TEXT DEFAULT '',
+            note TEXT DEFAULT '',
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_assets_category ON assets(category)",
+        "CREATE INDEX IF NOT EXISTS idx_assets_room ON assets(room_id)",
+        """CREATE TABLE IF NOT EXISTS tickets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT NOT NULL UNIQUE,
+            room_id INTEGER REFERENCES rooms(id),
+            location TEXT NOT NULL,
+            device TEXT NOT NULL,
+            fault_type TEXT NOT NULL,
+            description TEXT DEFAULT '',
+            contact_name TEXT NOT NULL,
+            contact_phone TEXT NOT NULL,
+            expect_time TEXT DEFAULT '',
+            source TEXT DEFAULT 'qr',
+            photos TEXT DEFAULT '[]',
+            videos TEXT DEFAULT '[]',
+            asset_id INTEGER REFERENCES assets(id),
+            reporter_id INTEGER REFERENCES reporters(id),
+            status TEXT NOT NULL DEFAULT 'pending',
+            dispatcher_id INTEGER REFERENCES staff(id),
+            assignee_id INTEGER REFERENCES staff(id),
+            accepted_at TEXT,
+            started_at TEXT,
+            finished_at TEXT,
+            confirm_at TEXT,
+            rating INTEGER,
+            confirm_comment TEXT DEFAULT '',
+            signature TEXT DEFAULT '',
+            fault_cause TEXT DEFAULT '',
+            solve_note TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status)",
+        "CREATE INDEX IF NOT EXISTS idx_tickets_reporter ON tickets(reporter_id)",
+        "CREATE INDEX IF NOT EXISTS idx_tickets_room ON tickets(room_id)",
+        "CREATE INDEX IF NOT EXISTS idx_tickets_assignee ON tickets(assignee_id)",
+        "CREATE INDEX IF NOT EXISTS idx_tickets_phone ON tickets(contact_phone)",
+        "CREATE INDEX IF NOT EXISTS idx_tickets_asset ON tickets(asset_id)",
+        """CREATE TABLE IF NOT EXISTS ticket_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+            actor TEXT NOT NULL,
+            action TEXT NOT NULL,
+            note TEXT DEFAULT '',
+            created_at TEXT NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_logs_ticket ON ticket_logs(ticket_id)",
+        """CREATE TABLE IF NOT EXISTS material_categories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            prefix TEXT NOT NULL UNIQUE,
+            sort INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1
+        )""",
+        """CREATE TABLE IF NOT EXISTS materials (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            category TEXT DEFAULT '',
+            category_id INTEGER REFERENCES material_categories(id),
+            spec TEXT DEFAULT '',
+            unit TEXT DEFAULT '个',
+            measure_mode TEXT DEFAULT 'quantity',
+            stock REAL NOT NULL DEFAULT 0,
+            warn_stock REAL NOT NULL DEFAULT 0,
+            location TEXT DEFAULT '',
+            unit_price REAL DEFAULT 0,
+            remark TEXT DEFAULT '',
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )""",
+        """CREATE TABLE IF NOT EXISTS stock_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            material_id INTEGER NOT NULL REFERENCES materials(id),
+            kind TEXT NOT NULL CHECK (kind IN ('in', 'out', 'adjust')),
+            qty REAL NOT NULL,
+            before_stock REAL NOT NULL,
+            after_stock REAL NOT NULL,
+            ticket_id INTEGER REFERENCES tickets(id),
+            operator TEXT NOT NULL,
+            note TEXT DEFAULT '',
+            created_at TEXT NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_stock_material ON stock_logs(material_id)",
+        """CREATE TABLE IF NOT EXISTS ticket_materials (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+            material_id INTEGER NOT NULL REFERENCES materials(id),
+            material_name TEXT NOT NULL,
+            spec TEXT DEFAULT '',
+            unit TEXT DEFAULT '',
+            qty REAL NOT NULL,
+            created_at TEXT NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_tm_ticket ON ticket_materials(ticket_id)",
+        """CREATE TABLE IF NOT EXISTS fault_types (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            sort INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1
+        )""",
+        """CREATE TABLE IF NOT EXISTS devices (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            sort INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1,
+            common_faults TEXT DEFAULT '[]',
+            default_fault_type TEXT DEFAULT ''
+        )""",
+        """CREATE TABLE IF NOT EXISTS transfers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+            from_staff_id INTEGER NOT NULL REFERENCES staff(id),
+            to_staff_id INTEGER NOT NULL REFERENCES staff(id),
+            status TEXT NOT NULL DEFAULT 'pending',
+            note TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            resolved_at TEXT
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_transfers_ticket ON transfers(ticket_id)",
+        "CREATE INDEX IF NOT EXISTS idx_transfers_to ON transfers(to_staff_id, status)",
+        """CREATE TABLE IF NOT EXISTS duty_weeks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            week_start TEXT NOT NULL UNIQUE,
+            staff_ids TEXT NOT NULL DEFAULT '[]',
+            note TEXT DEFAULT '',
+            created_by INTEGER REFERENCES staff(id),
+            created_at TEXT NOT NULL
+        )""",
+        """CREATE TABLE IF NOT EXISTS duty_adjustments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            week_start TEXT NOT NULL,
+            adjust_date TEXT NOT NULL,
+            start_time TEXT NOT NULL,
+            end_time TEXT NOT NULL,
+            staff_ids TEXT NOT NULL DEFAULT '[]',
+            note TEXT DEFAULT '',
+            created_by INTEGER REFERENCES staff(id),
+            created_at TEXT NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_adjust_week ON duty_adjustments(week_start)",
+        "CREATE INDEX IF NOT EXISTS idx_adjust_date ON duty_adjustments(adjust_date)",
+        """CREATE TABLE IF NOT EXISTS custom_roles (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            permissions TEXT DEFAULT '',
+            active INTEGER DEFAULT 1,
+            created_at TEXT NOT NULL
+        )""",
+        """CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )""",
+    ]
+
+
+def next_material_code(conn: CompatConnection, prefix: str) -> str:
     """按分类前缀生成下一个物资编号，如 XC-007。"""
     rows = conn.execute(
         "SELECT code FROM materials WHERE code LIKE ?", (prefix + "-%",)
@@ -383,13 +1359,44 @@ def next_material_code(conn: sqlite3.Connection, prefix: str) -> str:
     return f"{prefix}-{max_no + 1:03d}"
 
 
-def _ensure_column(conn: sqlite3.Connection, table: str, column: str, decl: str) -> None:
-    cols = [r["name"] for r in conn.execute(f"PRAGMA table_info({table})")]
-    if column not in cols:
-        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+def _table_columns(conn: CompatConnection, table: str) -> set:
+    if conn.dialect == "sqlite":
+        return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+    if conn.dialect == "mysql":
+        rows = conn.execute(
+            "SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS"
+            " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
+            (table,),
+        ).fetchall()
+        return {r["name"] for r in rows}
+    rows = conn.execute(
+        "SELECT column_name AS name FROM information_schema.columns"
+        " WHERE table_schema = current_schema() AND table_name = ?",
+        (table,),
+    ).fetchall()
+    return {r["name"] for r in rows}
 
 
-def _seed_dict(conn: sqlite3.Connection, table: str, names) -> None:
+def _ensure_column(
+    conn: CompatConnection,
+    table: str,
+    column: str,
+    decl: str,
+    mysql_decl: Optional[str] = None,
+    pg_decl: Optional[str] = None,
+) -> None:
+    cols = _table_columns(conn, table)
+    if column in cols:
+        return
+    col_decl = decl
+    if conn.dialect == "mysql" and mysql_decl:
+        col_decl = mysql_decl
+    elif conn.dialect == "postgresql" and pg_decl:
+        col_decl = pg_decl
+    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_decl}")
+
+
+def _seed_dict(conn: CompatConnection, table: str, names) -> None:
     if conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] > 0:
         return
     for i, name in enumerate(names, start=1):
@@ -398,7 +1405,7 @@ def _seed_dict(conn: sqlite3.Connection, table: str, names) -> None:
         )
 
 
-def _seed_device_faults(conn: sqlite3.Connection) -> None:
+def _seed_device_faults(conn: CompatConnection) -> None:
     """为默认常用设备补充常见故障现象与默认故障类型，不覆盖已有自定义内容。"""
     for name, (default_type, faults) in DEFAULT_DEVICE_FAULTS.items():
         row = conn.execute(
@@ -425,7 +1432,7 @@ def _seed_device_faults(conn: sqlite3.Connection) -> None:
             )
 
 
-def _seed_categories(conn: sqlite3.Connection) -> None:
+def _seed_categories(conn: CompatConnection) -> None:
     if conn.execute("SELECT COUNT(*) FROM material_categories").fetchone()[0] > 0:
         return
     for name, prefix, sort in DEFAULT_CATEGORIES:
@@ -435,7 +1442,7 @@ def _seed_categories(conn: sqlite3.Connection) -> None:
         )
 
 
-def _ensure_usage_material(conn: sqlite3.Connection) -> None:
+def _ensure_usage_material(conn: CompatConnection) -> None:
     """确保「散热硅脂」这类按次数计量的物资存在。"""
     if conn.execute("SELECT 1 FROM materials WHERE name = '散热硅脂'").fetchone():
         return
@@ -456,23 +1463,29 @@ def _ensure_usage_material(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def migrate(conn: sqlite3.Connection) -> None:
+def migrate(conn: CompatConnection) -> None:
     """兼容旧数据库：补充字段、字典与分类，并迁移物资编号。"""
-    _ensure_column(conn, "tickets", "expect_time", "TEXT DEFAULT ''")
-    _ensure_column(conn, "tickets", "signature", "TEXT DEFAULT ''")
-    _ensure_column(conn, "materials", "category_id", "INTEGER")
-    _ensure_column(conn, "staff", "email", "TEXT DEFAULT ''")
-    _ensure_column(conn, "staff", "roles", "TEXT DEFAULT ''")
-    _ensure_column(conn, "staff", "custom_role_ids", "TEXT DEFAULT ''")
-    _ensure_column(conn, "tickets", "source", "TEXT DEFAULT 'qr'")
-    _ensure_column(conn, "tickets", "photos", "TEXT DEFAULT '[]'")
-    _ensure_column(conn, "tickets", "videos", "TEXT DEFAULT '[]'")
-    _ensure_column(conn, "tickets", "asset_id", "INTEGER")
-    _ensure_column(conn, "devices", "common_faults", "TEXT DEFAULT '[]'")
-    _ensure_column(conn, "devices", "default_fault_type", "TEXT DEFAULT ''")
-    _ensure_column(conn, "rooms", "importance", "TEXT DEFAULT '普通'")
-    _ensure_column(conn, "materials", "measure_mode", "TEXT DEFAULT 'quantity'")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_tickets_asset ON tickets(asset_id)")
+    _ensure_column(conn, "tickets", "expect_time", "TEXT DEFAULT ''", mysql_decl="VARCHAR(100) DEFAULT ''")
+    _ensure_column(conn, "tickets", "signature", "TEXT DEFAULT ''", mysql_decl="LONGTEXT")
+    _ensure_column(conn, "materials", "category_id", "INTEGER", mysql_decl="INT NULL")
+    _ensure_column(conn, "staff", "email", "TEXT DEFAULT ''", mysql_decl="VARCHAR(191) DEFAULT ''")
+    _ensure_column(conn, "staff", "roles", "TEXT DEFAULT ''", mysql_decl="VARCHAR(255) DEFAULT ''")
+    _ensure_column(conn, "staff", "custom_role_ids", "TEXT DEFAULT ''", mysql_decl="VARCHAR(255) DEFAULT ''")
+    _ensure_column(conn, "tickets", "source", "TEXT DEFAULT 'qr'", mysql_decl="VARCHAR(32) DEFAULT 'qr'")
+    _ensure_column(conn, "tickets", "photos", "TEXT DEFAULT '[]'", mysql_decl="LONGTEXT")
+    _ensure_column(conn, "tickets", "videos", "TEXT DEFAULT '[]'", mysql_decl="LONGTEXT")
+    _ensure_column(conn, "tickets", "asset_id", "INTEGER", mysql_decl="INT NULL")
+    _ensure_column(conn, "devices", "common_faults", "TEXT DEFAULT '[]'", mysql_decl="LONGTEXT")
+    _ensure_column(conn, "devices", "default_fault_type", "TEXT DEFAULT ''", mysql_decl="VARCHAR(191) DEFAULT ''")
+    _ensure_column(conn, "rooms", "importance", "TEXT DEFAULT '普通'", mysql_decl="VARCHAR(32) DEFAULT '普通'")
+    _ensure_column(conn, "materials", "measure_mode", "TEXT DEFAULT 'quantity'", mysql_decl="VARCHAR(32) DEFAULT 'quantity'")
+    try:
+        if conn.dialect == "mysql":
+            conn.execute("CREATE INDEX idx_tickets_asset ON tickets(asset_id)")
+        else:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tickets_asset ON tickets(asset_id)")
+    except Exception:
+        pass
     _ensure_usage_material(conn)
     if conn.execute("SELECT COUNT(*) FROM custom_roles").fetchone()[0] == 0:
         conn.execute(
@@ -487,23 +1500,15 @@ def migrate(conn: sqlite3.Connection) -> None:
     conn.execute("UPDATE staff SET roles = role WHERE roles IS NULL OR roles = ''")
     for key, value in (("sla_pending_minutes", "15"), ("sla_accept_minutes", "60"),
                        ("sla_processing_hours", "4")):
-        conn.execute(
-            "INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (key, value)
-        )
+        init_setting(conn, key, value)
     for key in ("smtp_host", "smtp_port", "smtp_secure", "smtp_user",
                 "smtp_password", "mail_from", "mail_from_name"):
-        conn.execute(
-            "INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (key, "")
-        )
-    conn.execute(
-        "INSERT OR IGNORE INTO settings(key,value) VALUES('mail_enabled','0')"
-    )
-    conn.execute(
-        "UPDATE settings SET value = '587' WHERE key = 'smtp_port' AND value = ''"
-    )
-    conn.execute(
-        "UPDATE settings SET value = 'starttls' WHERE key = 'smtp_secure' AND value = ''"
-    )
+        init_setting(conn, key, "")
+    init_setting(conn, "mail_enabled", "0")
+    if get_setting(conn, "smtp_port") == "":
+        set_setting(conn, "smtp_port", "587")
+    if get_setting(conn, "smtp_secure") == "":
+        set_setting(conn, "smtp_secure", "starttls")
 
     conn.execute("DROP TABLE IF EXISTS duty_shifts")
     _seed_categories(conn)
@@ -511,10 +1516,7 @@ def migrate(conn: sqlite3.Connection) -> None:
     _seed_dict(conn, "devices", DEFAULT_DEVICES)
     _seed_device_faults(conn)
 
-    flag = conn.execute(
-        "SELECT value FROM settings WHERE key = 'material_codes_v2'"
-    ).fetchone()
-    if flag:
+    if get_setting(conn, "material_codes_v2"):
         conn.commit()
         return
 
@@ -534,7 +1536,8 @@ def migrate(conn: sqlite3.Connection) -> None:
     }
     rows = conn.execute("SELECT id, code, category FROM materials ORDER BY id").fetchall()
     # 先把编号换成临时值，避免唯一索引冲突
-    conn.execute("UPDATE materials SET code = 'TMP-' || id")
+    for row in rows:
+        conn.execute("UPDATE materials SET code = ? WHERE id = ?", (f"TMP-{row['id']}", row["id"]))
     seq = {name: 0 for name in cats}
     for row in rows:
         target = legacy_map.get((row["category"] or "").strip(), "其它")
@@ -557,13 +1560,11 @@ def migrate(conn: sqlite3.Connection) -> None:
             "UPDATE materials SET category = '其它', category_id = ? WHERE category_id IS NULL",
             (other["id"],),
         )
-    conn.execute(
-        "INSERT OR REPLACE INTO settings(key,value) VALUES('material_codes_v2','1')"
-    )
+    set_setting(conn, "material_codes_v2", "1")
     conn.commit()
 
 
-def seed(conn: sqlite3.Connection) -> None:
+def seed(conn: CompatConnection) -> None:
     """首次启动写入演示数据。"""
     if conn.execute("SELECT COUNT(*) FROM staff").fetchone()[0] == 0:
         users = [
@@ -700,16 +1701,16 @@ def seed(conn: sqlite3.Connection) -> None:
                 ),
             )
 
-    conn.execute(
-        "INSERT OR IGNORE INTO settings(key,value) VALUES('public_base_url','')"
-    )
+    init_setting(conn, "public_base_url", "")
     conn.commit()
 
 
-def init_db() -> None:
-    conn = connect()
+def init_db(cfg: Optional[dict] = None) -> None:
+    conn = connect(cfg)
     try:
-        conn.executescript(SCHEMA)
+        for stmt in _schema_statements(conn.dialect):
+            conn.execute(stmt)
+        conn.commit()
         seed(conn)
         migrate(conn)
         conn.commit()

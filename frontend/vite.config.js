@@ -9,6 +9,7 @@ export default defineConfig({
     proxy: {
       '/api': 'http://127.0.0.1:8008',
       '/print': 'http://127.0.0.1:8008',
+      '/uploads': 'http://127.0.0.1:8008',
     },
   },
   build: { chunkSizeWarningLimit: 1500 },

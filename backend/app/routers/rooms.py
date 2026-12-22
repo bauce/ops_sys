@@ -11,7 +11,7 @@ import qrcode
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 
-from ..db import get_db, now
+from ..db import get_db, get_setting, now
 from ..schemas import RoomIn
 from ..security import COOKIE_STAFF, current_staff, require_permissions, require_roles, sha256
 
@@ -71,11 +71,9 @@ def detect_lan_ip() -> str:
 
 
 def base_url(conn: sqlite3.Connection, request: Request) -> str:
-    row = conn.execute(
-        "SELECT value FROM settings WHERE key = 'public_base_url'"
-    ).fetchone()
-    if row and row["value"]:
-        return row["value"].rstrip("/")
+    val = get_setting(conn, "public_base_url")
+    if val:
+        return val.rstrip("/")
     env_base = os.environ.get("OPS_PUBLIC_BASE_URL", "").strip()
     if env_base:
         return env_base.rstrip("/")

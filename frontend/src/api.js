@@ -70,6 +70,9 @@ export const api = {
   emailSettings: () => req('/api/staff/settings/email'),
   saveEmailSettings: (data) => req('/api/staff/settings/email', { method: 'PUT', body: data }),
   testEmail: (to) => req('/api/staff/settings/email/test', { method: 'POST', body: { to } }),
+  databaseSettings: () => req('/api/staff/settings/database'),
+  testDatabase: (data) => req('/api/staff/settings/database/test', { method: 'POST', body: data }),
+  saveDatabaseSettings: (data) => req('/api/staff/settings/database', { method: 'PUT', body: data }),
 
   // ---------- 工单 ----------
   tickets: (params) => req('/api/staff/tickets', { params }),

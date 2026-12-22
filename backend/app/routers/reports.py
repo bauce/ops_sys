@@ -44,6 +44,16 @@ def summary(
         row = conn.execute(sql, params).fetchone()
         return row[0] if row else 0
 
+    def _hours_between(start_ts, end_ts):
+        if not start_ts or not end_ts:
+            return None
+        try:
+            t0 = datetime.strptime(str(start_ts)[:19], "%Y-%m-%d %H:%M:%S")
+            t1 = datetime.strptime(str(end_ts)[:19], "%Y-%m-%d %H:%M:%S")
+            return (t1 - t0).total_seconds() / 3600.0
+        except (TypeError, ValueError):
+            return None
+
     created_total = scalar(f"SELECT COUNT(*) FROM tickets t WHERE {base}", (s, e))
     confirmed_total = scalar(
         "SELECT COUNT(*) FROM tickets t WHERE t.status='confirmed'"
@@ -51,16 +61,14 @@ def summary(
         (s, e),
     )
     cancelled_total = scalar(f"SELECT COUNT(*) FROM tickets t WHERE {base} AND t.status='cancelled'", (s, e))
-    avg_response = scalar(
-        f"SELECT AVG((julianday(t.accepted_at)-julianday(t.created_at))*24) FROM tickets t"
-        f" WHERE {base} AND t.accepted_at IS NOT NULL",
+    time_rows = conn.execute(
+        f"SELECT t.created_at, t.accepted_at, t.finished_at FROM tickets t WHERE {base}",
         (s, e),
-    ) or 0
-    avg_repair = scalar(
-        f"SELECT AVG((julianday(t.finished_at)-julianday(t.created_at))*24) FROM tickets t"
-        f" WHERE {base} AND t.finished_at IS NOT NULL",
-        (s, e),
-    ) or 0
+    ).fetchall()
+    resp_list = [h for r in time_rows if (h := _hours_between(r["created_at"], r["accepted_at"])) is not None]
+    repair_list = [h for r in time_rows if (h := _hours_between(r["created_at"], r["finished_at"])) is not None]
+    avg_response = (sum(resp_list) / len(resp_list)) if resp_list else 0
+    avg_repair = (sum(repair_list) / len(repair_list)) if repair_list else 0
     rating = conn.execute(
         "SELECT AVG(rating), COUNT(rating) FROM tickets t WHERE t.status='confirmed'"
         " AND substr(t.confirm_at,1,10) BETWEEN ? AND ?",
@@ -84,22 +92,32 @@ def summary(
         )
     ]
 
-    engineers = []
+    eng_map = {}
     for r in conn.execute(
-        f"""SELECT st.name, COUNT(t.id) assigned,
-                   SUM(CASE WHEN t.status='confirmed' THEN 1 ELSE 0 END) done,
-                   AVG(CASE WHEN t.finished_at IS NOT NULL
-                       THEN (julianday(t.finished_at)-julianday(t.created_at))*24 END) avg_hours
+        f"""SELECT t.assignee_id, st.name, t.status, t.created_at, t.finished_at
             FROM tickets t JOIN staff st ON st.id = t.assignee_id
-            WHERE {base} GROUP BY t.assignee_id ORDER BY assigned DESC""",
+            WHERE {base}""",
         (s, e),
     ):
-        engineers.append({
-            "name": r["name"],
-            "assigned": r["assigned"],
-            "done": r["done"] or 0,
-            "avg_hours": round(r["avg_hours"] or 0, 1),
-        })
+        bucket = eng_map.setdefault(
+            r["assignee_id"],
+            {"name": r["name"], "assigned": 0, "done": 0, "hours": []},
+        )
+        bucket["assigned"] += 1
+        if r["status"] == "confirmed":
+            bucket["done"] += 1
+        h = _hours_between(r["created_at"], r["finished_at"])
+        if h is not None:
+            bucket["hours"].append(h)
+    engineers = [
+        {
+            "name": v["name"],
+            "assigned": v["assigned"],
+            "done": v["done"],
+            "avg_hours": round(sum(v["hours"]) / len(v["hours"]), 1) if v["hours"] else 0,
+        }
+        for v in sorted(eng_map.values(), key=lambda x: x["assigned"], reverse=True)
+    ]
 
     rooms = [
         {
@@ -108,7 +126,7 @@ def summary(
             "count": r["c"],
         }
         for r in conn.execute(
-            f"""SELECT t.location, r.importance, COUNT(*) c
+            f"""SELECT t.location, MAX(r.importance) AS importance, COUNT(*) c
                 FROM tickets t LEFT JOIN rooms r ON r.id = t.room_id
                 WHERE {base} GROUP BY t.location ORDER BY c DESC LIMIT 8""",
             (s, e),
@@ -142,9 +160,11 @@ def summary(
         trend.append({"date": ds, "created": created, "done": done})
         day += timedelta(days=1)
 
+    cutoff = (datetime.now() - timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
     overdue_pending = scalar(
         "SELECT COUNT(*) FROM tickets t WHERE t.status='pending'"
-        " AND t.created_at < datetime('now','localtime','-15 minutes')"
+        " AND t.created_at < ?",
+        (cutoff,),
     )
     open_total = scalar(
         "SELECT COUNT(*) FROM tickets t WHERE t.status IN"

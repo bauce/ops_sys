@@ -70,6 +70,18 @@ def spa(full_path: str):
         raise HTTPException(status_code=404, detail="接口不存在")
     target = (DIST_DIR / full_path).resolve()
     if full_path and str(target).startswith(str(DIST_DIR.resolve())) and target.is_file():
+        if full_path == "sw.js":
+            return FileResponse(
+                target,
+                media_type="application/javascript; charset=utf-8",
+                headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+            )
+        if full_path == "manifest.webmanifest":
+            return FileResponse(
+                target,
+                media_type="application/manifest+json; charset=utf-8",
+                headers={"Cache-Control": "no-cache"},
+            )
         return FileResponse(target)
     index = DIST_DIR / "index.html"
     if index.is_file():

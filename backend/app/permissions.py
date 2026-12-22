@@ -1,4 +1,5 @@
 """角色权限：内置角色 + 可自由配置的自定义角色。"""
+from .db import delete_setting, get_setting, set_setting, setting_exists
 
 PERMISSION_CATALOG = [
     ("工单", [
@@ -48,46 +49,30 @@ def get_builtin_permissions(conn, role: str) -> set:
     if role == "admin":
         return set(ALL_PERMISSIONS)
     if role in EDITABLE_BUILTIN_ROLES and conn is not None:
-        row = conn.execute(
-            "SELECT value FROM settings WHERE key = ?",
-            (f"{BUILTIN_PERM_KEY_PREFIX}{role}",),
-        ).fetchone()
-        if row is not None:
-            return set(split_perms(row["value"]))
+        key = f"{BUILTIN_PERM_KEY_PREFIX}{role}"
+        if setting_exists(conn, key):
+            return set(split_perms(get_setting(conn, key)))
     return set(BUILTIN_PERMISSIONS.get(role, set()))
 
 
 def has_custom_builtin_permissions(conn, role: str) -> bool:
     if role not in EDITABLE_BUILTIN_ROLES or conn is None:
         return False
-    return (
-        conn.execute(
-            "SELECT 1 FROM settings WHERE key = ?",
-            (f"{BUILTIN_PERM_KEY_PREFIX}{role}",),
-        ).fetchone()
-        is not None
-    )
+    return setting_exists(conn, f"{BUILTIN_PERM_KEY_PREFIX}{role}")
 
 
 def save_builtin_permissions(conn, role: str, permissions) -> list:
     if role not in EDITABLE_BUILTIN_ROLES:
         raise ValueError("仅支持自定义报障受理员和运维工程师的权限")
     perms = sorted({p for p in (permissions or []) if p in ALL_PERMISSIONS})
-    conn.execute(
-        "INSERT INTO settings(key, value) VALUES(?, ?)"
-        " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (f"{BUILTIN_PERM_KEY_PREFIX}{role}", ",".join(perms)),
-    )
+    set_setting(conn, f"{BUILTIN_PERM_KEY_PREFIX}{role}", ",".join(perms))
     return perms
 
 
 def reset_builtin_permissions(conn, role: str) -> list:
     if role not in EDITABLE_BUILTIN_ROLES:
         raise ValueError("仅支持重置报障受理员和运维工程师的权限")
-    conn.execute(
-        "DELETE FROM settings WHERE key = ?",
-        (f"{BUILTIN_PERM_KEY_PREFIX}{role}",),
-    )
+    delete_setting(conn, f"{BUILTIN_PERM_KEY_PREFIX}{role}")
     return sorted(BUILTIN_PERMISSIONS.get(role, set()))
 
 

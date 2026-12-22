@@ -122,6 +122,114 @@
         </div>
       </el-tab-pane>
 
+      <!-- 数据库配置 -->
+      <el-tab-pane v-if="isAdmin" label="数据库配置" name="database">
+        <div class="section-card">
+          <div class="card-title">
+            <span>数据库连接配置</span>
+            <div class="gap-8">
+              <el-tag size="small" type="primary" effect="light">{{ dbEngineLabel(dbCurrent.engine) }}</el-tag>
+              <el-tag size="small" type="info" effect="plain">
+                {{ dbCurrent.source === 'file' ? '界面配置' : (dbCurrent.source === 'env' ? '环境变量' : '系统默认') }}
+              </el-tag>
+            </div>
+          </div>
+          <div class="muted" style="font-size: 13px; margin: -4px 0 12px">
+            当前连接：<b>{{ dbCurrent.summary || 'SQLite（本地默认）' }}</b>
+          </div>
+          <el-alert
+            type="warning"
+            :closable="false"
+            show-icon
+            style="margin-bottom: 16px; border-radius: 8px"
+            title="切换数据库前请先点击「测试连接」。切换到新空库会自动建表并初始化默认管理员（admin / admin123），原库数据不会自动迁移；保存后建议重新登录。"
+          />
+          <el-form label-position="top" style="max-width: 720px">
+            <el-form-item label="数据库类型">
+              <el-radio-group v-model="dbForm.engine" @change="onDbEngineChange">
+                <el-radio-button value="sqlite">SQLite（本地默认）</el-radio-button>
+                <el-radio-button value="mysql">MySQL</el-radio-button>
+                <el-radio-button value="mariadb">MariaDB</el-radio-button>
+                <el-radio-button value="postgresql">PostgreSQL (PgSQL)</el-radio-button>
+              </el-radio-group>
+            </el-form-item>
+
+            <el-alert
+              v-if="dbForm.engine !== 'sqlite' && !dbDrivers[dbForm.engine]"
+              type="error"
+              :closable="false"
+              show-icon
+              style="margin-bottom: 14px; border-radius: 8px"
+              :title="dbForm.engine === 'postgresql'
+                ? '当前后端环境未安装 PostgreSQL 驱动，请先执行：pip install psycopg2-binary'
+                : '当前后端环境未安装 MySQL/MariaDB 驱动，请先执行：pip install PyMySQL'"
+            />
+
+            <template v-if="dbForm.engine === 'sqlite'">
+              <el-form-item label="SQLite 文件路径">
+                <el-input v-model="dbForm.path" placeholder="留空使用默认路径 backend/data/ops.db" />
+              </el-form-item>
+            </template>
+
+            <template v-else>
+              <el-row :gutter="12">
+                <el-col :span="16">
+                  <el-form-item label="主机地址" required>
+                    <el-input v-model="dbForm.host" placeholder="如 127.0.0.1 或 db.example.com" />
+                  </el-form-item>
+                </el-col>
+                <el-col :span="8">
+                  <el-form-item label="端口" required>
+                    <el-input-number v-model="dbForm.port" :min="1" :max="65535" controls-position="right" style="width: 100%" />
+                  </el-form-item>
+                </el-col>
+              </el-row>
+              <el-row :gutter="12">
+                <el-col :span="12">
+                  <el-form-item label="数据库名" required>
+                    <el-input v-model="dbForm.database" placeholder="如 ops_system" />
+                  </el-form-item>
+                </el-col>
+                <el-col :span="12">
+                  <el-form-item label="用户名" required>
+                    <el-input v-model="dbForm.user" placeholder="数据库账号" />
+                  </el-form-item>
+                </el-col>
+              </el-row>
+              <el-row :gutter="12">
+                <el-col :span="12">
+                  <el-form-item label="密码">
+                    <el-input
+                      v-model="dbForm.password"
+                      type="password"
+                      show-password
+                      :placeholder="dbCurrent.password_set && dbCurrent.engine === dbForm.engine ? '已设置，留空表示不修改' : '请输入数据库密码'"
+                    />
+                  </el-form-item>
+                </el-col>
+                <el-col v-if="dbForm.engine !== 'postgresql'" :span="12">
+                  <el-form-item label="字符集">
+                    <el-input v-model="dbForm.charset" placeholder="utf8mb4" />
+                  </el-form-item>
+                </el-col>
+              </el-row>
+              <el-form-item label="安全连接">
+                <el-switch v-model="dbForm.ssl" active-text="启用 SSL / TLS 连接" />
+              </el-form-item>
+            </template>
+
+            <div class="gap-8" style="flex-wrap: wrap">
+              <el-button :loading="dbTesting" @click="testDb">测试连接</el-button>
+              <el-button type="primary" :loading="dbSaving" @click="saveDb">保存并应用</el-button>
+              <el-button v-if="dbCurrent.source === 'file'" :loading="dbSaving" @click="resetDb">恢复默认配置</el-button>
+            </div>
+            <div v-if="dbTestMsg" style="margin-top: 10px; font-size: 13px; color: #16a34a">
+              {{ dbTestMsg }}
+            </div>
+          </el-form>
+        </div>
+      </el-tab-pane>
+
       <!-- 邮件配置 -->
       <el-tab-pane v-if="isAdmin" label="邮件通知" name="email">
         <div class="section-card">
@@ -525,6 +633,15 @@ const mail = reactive({
 })
 const testTo = ref('')
 const testing = ref(false)
+const dbCurrent = reactive({ engine: 'sqlite', summary: '', source: 'default', password_set: false })
+const dbDrivers = reactive({ sqlite: true, mysql: false, mariadb: false, postgresql: false })
+const dbForm = reactive({
+  engine: 'sqlite', path: '', host: '', port: 3306, user: '',
+  password: '', database: '', ssl: false, charset: 'utf8mb4',
+})
+const dbTesting = ref(false)
+const dbSaving = ref(false)
+const dbTestMsg = ref('')
 const resetUser = ref(null)
 const resetPassword = ref('')
 const submitting = ref(false)
@@ -545,7 +662,7 @@ const deviceForm = reactive({ id: null, name: '', default_fault_type: '', common
 onMounted(async () => {
   await Promise.all([loadDicts(), loadCategories()])
   await loadUsers()
-  if (isAdmin.value) await Promise.all([loadSettings(), loadEmail(), loadRoles()])
+  if (isAdmin.value) await Promise.all([loadSettings(), loadDatabase(), loadEmail(), loadRoles()])
 })
 
 async function loadDicts() {
@@ -873,6 +990,96 @@ async function removeRole(row) {
     await loadRoles()
   } catch (e) {
     if (e !== 'cancel') ElMessage.error(e.message || '删除失败')
+  }
+}
+
+function dbEngineLabel(engine) {
+  return { sqlite: 'SQLite', mysql: 'MySQL', mariadb: 'MariaDB', postgresql: 'PostgreSQL' }[engine] || engine
+}
+
+function onDbEngineChange(engine) {
+  dbTestMsg.value = ''
+  if (engine === 'postgresql') dbForm.port = 5432
+  else if (engine === 'mysql' || engine === 'mariadb') dbForm.port = 3306
+}
+
+async function loadDatabase() {
+  try {
+    const res = await api.databaseSettings()
+    const cfg = res.config || {}
+    Object.assign(dbCurrent, cfg)
+    Object.assign(dbDrivers, res.drivers || {})
+    Object.assign(dbForm, {
+      engine: cfg.engine || 'sqlite',
+      path: cfg.path || '',
+      host: cfg.host || '',
+      port: cfg.port || (cfg.engine === 'postgresql' ? 5432 : 3306),
+      user: cfg.user || '',
+      password: '',
+      database: cfg.database || '',
+      ssl: !!cfg.ssl,
+      charset: cfg.charset || 'utf8mb4',
+    })
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
+
+async function testDb() {
+  dbTesting.value = true
+  dbTestMsg.value = ''
+  try {
+    const res = await api.testDatabase({ ...dbForm })
+    dbTestMsg.value = `连接成功：${dbEngineLabel(res.engine)}（${res.version}）`
+    ElMessage.success('数据库连接测试成功')
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    dbTesting.value = false
+  }
+}
+
+async function saveDb() {
+  try {
+    await ElMessageBox.confirm(
+      `确定保存并切换到「${dbEngineLabel(dbForm.engine)}」？系统会自动校验连接并在目标库初始化表结构。`,
+      '切换数据库',
+      { type: 'warning', confirmButtonText: '确认切换', cancelButtonText: '取消' }
+    )
+  } catch (e) {
+    return
+  }
+  dbSaving.value = true
+  dbTestMsg.value = ''
+  try {
+    const res = await api.saveDatabaseSettings({ ...dbForm })
+    Object.assign(dbCurrent, res.config || {})
+    dbForm.password = ''
+    dbTestMsg.value = `已切换并初始化成功：${dbEngineLabel(res.config?.engine)}（${res.version}）`
+    ElMessage.success('数据库配置已保存并应用')
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    dbSaving.value = false
+  }
+}
+
+async function resetDb() {
+  try {
+    await ElMessageBox.confirm('确定清除界面保存的数据库配置，恢复为环境变量或默认 SQLite？', '恢复默认配置', { type: 'warning' })
+  } catch (e) {
+    return
+  }
+  dbSaving.value = true
+  dbTestMsg.value = ''
+  try {
+    await api.saveDatabaseSettings({ reset: true })
+    await loadDatabase()
+    ElMessage.success('已恢复默认数据库配置')
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    dbSaving.value = false
   }
 }
 

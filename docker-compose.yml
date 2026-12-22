@@ -10,6 +10,14 @@ services:
     environment:
       TZ: Asia/Shanghai
       OPS_DB: /app/backend/data/ops.db
+      OPS_DB_TYPE: ${OPS_DB_TYPE:-sqlite}
+      OPS_DB_URL: ${OPS_DB_URL:-}
+      OPS_DB_HOST: ${OPS_DB_HOST:-}
+      OPS_DB_PORT: ${OPS_DB_PORT:-}
+      OPS_DB_USER: ${OPS_DB_USER:-}
+      OPS_DB_PASSWORD: ${OPS_DB_PASSWORD:-}
+      OPS_DB_NAME: ${OPS_DB_NAME:-}
+      OPS_DB_SSL: ${OPS_DB_SSL:-0}
       PORT: ${PORT:-8008}
       OPS_PUBLIC_BASE_URL: ${OPS_PUBLIC_BASE_URL:-}
       OPS_TEST_MODE: ${OPS_TEST_MODE:-0}

@@ -266,11 +266,13 @@ def import_assets(
                 "SELECT * FROM rooms WHERE room_no = ?", (room_hint,)
             ).fetchone()
             if not room:
-                room = conn.execute(
-                    "SELECT * FROM rooms WHERE ? LIKE '%' || room_no || '%'"
-                    " AND active = 1 LIMIT 1",
-                    (room_hint,),
-                ).fetchone()
+                active_rooms = conn.execute(
+                    "SELECT * FROM rooms WHERE active = 1"
+                ).fetchall()
+                for cand in active_rooms:
+                    if cand["room_no"] and cand["room_no"] in room_hint:
+                        room = cand
+                        break
             if room:
                 room_id = room["id"]
                 location = room_location(conn, room_id)
@@ -313,12 +315,12 @@ def create_asset(
     ts = now()
     columns = ["code"] + list(data.keys()) + ["active", "created_at", "updated_at"]
     values = [code] + list(data.values()) + [1, ts, ts]
-    conn.execute(
+    cur = conn.execute(
         f"INSERT INTO assets({', '.join(columns)}) VALUES({', '.join('?' * len(columns))})",
         values,
     )
     conn.commit()
-    return {"ok": True, "code": code, "id": conn.execute("SELECT last_insert_rowid()").fetchone()[0]}
+    return {"ok": True, "code": code, "id": cur.lastrowid}
 
 
 @router.put("/{asset_id}")

@@ -5,7 +5,20 @@ import sqlite3
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from .. import mailer
-from ..db import get_db, now
+from ..db import (
+    available_drivers,
+    get_db,
+    get_setting,
+    init_db,
+    load_db_config,
+    normalize_db_config,
+    now,
+    public_db_config,
+    reset_db_config,
+    save_db_config,
+    set_setting,
+    test_connection,
+)
 from ..schemas import EmailConfigIn, EmailTestIn, LoginIn, StaffIn
 from ..test_mode import is_test_mode
 from ..permissions import (
@@ -271,10 +284,7 @@ def get_settings(
     conn: sqlite3.Connection = Depends(get_db),
     staff: dict = Depends(current_staff),
 ):
-    row = conn.execute(
-        "SELECT value FROM settings WHERE key = 'public_base_url'"
-    ).fetchone()
-    return {"public_base_url": row["value"] if row else ""}
+    return {"public_base_url": get_setting(conn, "public_base_url")}
 
 
 @router.put("/settings")
@@ -284,13 +294,61 @@ def update_settings(
     admin: dict = Depends(require_roles("admin")),
 ):
     url = (payload.get("public_base_url") or "").strip().rstrip("/")
-    conn.execute(
-        "INSERT INTO settings(key,value) VALUES('public_base_url',?)"
-        " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (url,),
-    )
+    set_setting(conn, "public_base_url", url)
     conn.commit()
     return {"ok": True, "public_base_url": url}
+
+
+# ---------------- 数据库配置 ----------------
+
+@router.get("/settings/database")
+def get_database_settings(
+    admin: dict = Depends(require_roles("admin")),
+):
+    cfg = load_db_config()
+    return {
+        "config": public_db_config(cfg),
+        "drivers": available_drivers(),
+    }
+
+
+@router.post("/settings/database/test")
+def test_database_settings(
+    payload: dict,
+    admin: dict = Depends(require_roles("admin")),
+):
+    existing = load_db_config()
+    try:
+        cfg = normalize_db_config(payload, existing=existing)
+        result = test_connection(cfg)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"连接失败：{exc}")
+    return {"ok": True, "engine": result["engine"], "version": result["version"]}
+
+
+@router.put("/settings/database")
+def update_database_settings(
+    payload: dict,
+    admin: dict = Depends(require_roles("admin")),
+):
+    if payload.get("reset"):
+        cfg = reset_db_config()
+        try:
+            init_db(cfg)
+            info = test_connection(cfg)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"恢复默认数据库失败：{exc}")
+        return {"ok": True, "config": public_db_config(cfg), "version": info["version"]}
+
+    existing = load_db_config()
+    try:
+        cfg = normalize_db_config(payload, existing=existing)
+        info = test_connection(cfg)
+        init_db(cfg)
+        saved = save_db_config(cfg)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"保存数据库配置失败：{exc}")
+    return {"ok": True, "config": public_db_config(saved), "version": info["version"]}
 
 
 # ---------------- 邮件配置 ----------------
@@ -335,11 +393,7 @@ def update_email_settings(
     if payload.smtp_password:
         data["smtp_password"] = payload.smtp_password
     for key, value in data.items():
-        conn.execute(
-            "INSERT INTO settings(key,value) VALUES(?,?)"
-            " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (key, value),
-        )
+        set_setting(conn, key, value)
     conn.commit()
     return {"ok": True}
 
@@ -386,25 +440,29 @@ def list_custom_roles(
     rows = conn.execute(
         "SELECT * FROM custom_roles ORDER BY id"
     ).fetchall()
+    active_staff = conn.execute(
+        "SELECT role, roles, custom_role_ids FROM staff WHERE active = 1"
+    ).fetchall()
+    custom_counts = {}
+    builtin_counts = {"admin": 0, "dispatcher": 0, "engineer": 0}
+    for s in active_staff:
+        for cid in parse_ids(s["custom_role_ids"]):
+            custom_counts[cid] = custom_counts.get(cid, 0) + 1
+        for rk in parse_roles(s["roles"], s["role"]):
+            if rk in builtin_counts:
+                builtin_counts[rk] += 1
+
     items = []
     for row in rows:
         item = dict(row)
         item["permissions"] = split_perms(item["permissions"])
         item["permission_names"] = [PERMISSION_NAMES.get(p, p) for p in item["permissions"]]
-        item["user_count"] = conn.execute(
-            "SELECT COUNT(*) FROM staff WHERE active = 1 AND (',' || custom_role_ids || ',') LIKE ?",
-            (f"%,{row['id']},%",),
-        ).fetchone()[0]
+        item["user_count"] = custom_counts.get(row["id"], 0)
         items.append(item)
     builtin_items = []
     for role_key in ("admin", "dispatcher", "engineer"):
         perms = sorted(get_builtin_permissions(conn, role_key))
         defaults = sorted(BUILTIN_PERMISSIONS.get(role_key, set()))
-        user_count = conn.execute(
-            "SELECT COUNT(*) FROM staff WHERE active = 1"
-            " AND (',' || COALESCE(NULLIF(roles, ''), role) || ',') LIKE ?",
-            (f"%,{role_key},%",),
-        ).fetchone()[0]
         builtin_items.append({
             "key": role_key,
             "name": ROLE_NAMES.get(role_key, role_key),
@@ -413,7 +471,7 @@ def list_custom_roles(
             "permissions": perms,
             "permission_names": [PERMISSION_NAMES.get(p, p) for p in perms],
             "default_permissions": defaults,
-            "user_count": user_count,
+            "user_count": builtin_counts.get(role_key, 0),
         })
     return {
         "builtin_roles": builtin_items,
@@ -494,10 +552,10 @@ def delete_custom_role(
     conn: sqlite3.Connection = Depends(get_db),
     staff: dict = Depends(require_roles("admin")),
 ):
-    used = conn.execute(
-        "SELECT COUNT(*) FROM staff WHERE active = 1 AND (',' || custom_role_ids || ',') LIKE ?",
-        (f"%,{role_id},%",),
-    ).fetchone()[0]
+    active_staff = conn.execute(
+        "SELECT custom_role_ids FROM staff WHERE active = 1"
+    ).fetchall()
+    used = sum(1 for s in active_staff if role_id in parse_ids(s["custom_role_ids"]))
     if used:
         raise HTTPException(status_code=400, detail="该角色仍分配给账号，无法删除")
     conn.execute("DELETE FROM custom_roles WHERE id = ?", (role_id,))

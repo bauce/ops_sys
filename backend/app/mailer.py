@@ -6,7 +6,7 @@ from email.message import EmailMessage
 from email.utils import formataddr
 from html import escape
 
-from .db import connect, now
+from .db import connect, get_setting, get_settings_by_prefix, now
 from .tickets_common import STATUS_TEXT
 
 MAIL_KEYS = (
@@ -30,13 +30,7 @@ def get_config(conn=None) -> dict:
     own = conn is None
     conn = conn or connect()
     try:
-        rows = {
-            r["key"]: r["value"]
-            for r in conn.execute(
-                "SELECT key, value FROM settings WHERE key LIKE 'smtp_%'"
-                " OR key LIKE 'mail_%'"
-            )
-        }
+        rows = get_settings_by_prefix(conn, ("smtp_", "mail_"))
     finally:
         if own:
             conn.close()
@@ -100,11 +94,8 @@ def send(to: str, subject: str, html: str, text: str = "") -> tuple:
 def app_link(path: str) -> str:
     conn = connect()
     try:
-        row = conn.execute(
-            "SELECT value FROM settings WHERE key = 'public_base_url'"
-        ).fetchone()
         base = (
-            (row["value"] if row else "")
+            get_setting(conn, "public_base_url")
             or os.environ.get("OPS_PUBLIC_BASE_URL", "").strip()
             or "http://127.0.0.1:8008"
         )
