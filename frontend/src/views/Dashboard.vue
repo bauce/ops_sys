@@ -176,7 +176,7 @@
           <el-col :span="12">
             <el-form-item label="故障类型" required>
               <el-select v-model="manual.fault_type" placeholder="请选择" style="width: 100%">
-                <el-option v-for="t in faultTypes" :key="t" :label="t" :value="t" />
+                <el-option v-for="t in manualFaultTypes" :key="t" :label="t" :value="t" />
               </el-select>
             </el-form-item>
           </el-col>
@@ -389,7 +389,7 @@
           <el-col :xs="24" :sm="8">
             <el-form-item label="故障类型" required>
               <el-select v-model="selfForm.fault_type" placeholder="请选择" style="width: 100%">
-                <el-option v-for="t in faultTypes" :key="t" :label="t" :value="t" />
+                <el-option v-for="t in selfFaultTypes" :key="t" :label="t" :value="t" />
               </el-select>
             </el-form-item>
           </el-col>
@@ -485,6 +485,12 @@ const selfForm = reactive({
 })
 const manualMatchedDevice = computed(() => findMatchedDevice(manual.device))
 const selfMatchedDevice = computed(() => findMatchedDevice(selfForm.device))
+const manualFaultTypes = computed(() =>
+  manualMatchedDevice.value?.fault_types?.length ? manualMatchedDevice.value.fault_types : faultTypes.value
+)
+const selfFaultTypes = computed(() =>
+  selfMatchedDevice.value?.fault_types?.length ? selfMatchedDevice.value.fault_types : faultTypes.value
+)
 const acceptVisible = ref(false)
 const accepting = ref(null)
 const assigneeId = ref(null)
@@ -557,10 +563,23 @@ function findMatchedDevice(name) {
   return deviceItems.value.find((d) => d.name && clean.includes(d.name)) || null
 }
 
+function applyDeviceFaultType(target, hit, forceDefault = false) {
+  if (!hit) return
+  if (hit.fault_types?.length) {
+    if (forceDefault || !hit.fault_types.includes(target.fault_type)) {
+      target.fault_type = hit.fault_types[0]
+    }
+  } else if (hit.default_fault_type) {
+    target.fault_type = hit.default_fault_type
+  } else if (forceDefault) {
+    target.fault_type = '其他'
+  }
+}
+
 function pickManualDevice(item) {
   manual.device = item.name
   manualSelectedFaults.value = []
-  manual.fault_type = item.default_fault_type || '其他'
+  applyDeviceFaultType(manual, item, true)
 }
 
 function toggleManualFault(fault) {
@@ -572,7 +591,7 @@ function toggleManualFault(fault) {
 function pickSelfDevice(item) {
   selfForm.device = item.name
   selfSelectedFaults.value = []
-  selfForm.fault_type = item.default_fault_type || '其他'
+  applyDeviceFaultType(selfForm, item, true)
 }
 
 function toggleSelfFault(fault) {
@@ -590,8 +609,8 @@ function onPickAsset(assetId) {
   selfForm.location = asset.location || selfForm.location
   selfSelectedFaults.value = []
   const hit = findMatchedDevice(asset.name)
-  if (hit && hit.default_fault_type) {
-    selfForm.fault_type = hit.default_fault_type
+  if (hit) {
+    applyDeviceFaultType(selfForm, hit, false)
   } else if (!selfForm.fault_type) {
     selfForm.fault_type = '其他'
   }
@@ -662,8 +681,7 @@ watch(
   (val, oldVal) => {
     if ((val || '').trim() !== (oldVal || '').trim()) {
       manualSelectedFaults.value = []
-      const hit = findMatchedDevice(val)
-      if (hit && hit.default_fault_type) manual.fault_type = hit.default_fault_type
+      applyDeviceFaultType(manual, findMatchedDevice(val), false)
     }
   }
 )
@@ -673,8 +691,7 @@ watch(
   (val, oldVal) => {
     if ((val || '').trim() !== (oldVal || '').trim()) {
       selfSelectedFaults.value = []
-      const hit = findMatchedDevice(val)
-      if (hit && hit.default_fault_type) selfForm.fault_type = hit.default_fault_type
+      applyDeviceFaultType(selfForm, findMatchedDevice(val), false)
     }
   }
 )

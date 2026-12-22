@@ -63,6 +63,10 @@ def list_items(
         if table == "devices":
             item["common_faults"] = _parse_common_faults(item.get("common_faults"))
             item["default_fault_type"] = item.get("default_fault_type") or ""
+            ft_list = _parse_common_faults(item.get("fault_types"))
+            if not ft_list and item["default_fault_type"]:
+                ft_list = [item["default_fault_type"]]
+            item["fault_types"] = ft_list
         items.append(item)
     return {"items": items}
 
@@ -83,10 +87,21 @@ def create_item(
     sort = conn.execute(f"SELECT COALESCE(MAX(sort),0)+1 FROM {table}").fetchone()[0]
     if table == "devices":
         faults = _parse_common_faults(payload.get("common_faults"))
-        default_type = (payload.get("default_fault_type") or "").strip()
+        if "fault_types" in payload:
+            ft_list = _parse_common_faults(payload.get("fault_types"))
+            default_type = ft_list[0] if ft_list else ""
+        else:
+            default_type = (payload.get("default_fault_type") or "").strip()
+            ft_list = [default_type] if default_type else []
         conn.execute(
-            "INSERT INTO devices(name,sort,active,common_faults,default_fault_type) VALUES(?,?,1,?,?)",
-            (name, sort, json.dumps(faults, ensure_ascii=False), default_type),
+            "INSERT INTO devices(name,sort,active,common_faults,default_fault_type,fault_types) VALUES(?,?,1,?,?,?)",
+            (
+                name,
+                sort,
+                json.dumps(faults, ensure_ascii=False),
+                default_type,
+                json.dumps(ft_list, ensure_ascii=False),
+            ),
         )
     else:
         conn.execute(
@@ -121,20 +136,58 @@ def update_item(
             if "common_faults" in payload
             else _parse_common_faults(row["common_faults"])
         )
-        default_type = (
-            (payload.get("default_fault_type") or "").strip()
-            if "default_fault_type" in payload
-            else (row["default_fault_type"] or "")
-        )
+        if "fault_types" in payload:
+            ft_list = _parse_common_faults(payload.get("fault_types"))
+            default_type = ft_list[0] if ft_list else ""
+        elif "default_fault_type" in payload:
+            default_type = (payload.get("default_fault_type") or "").strip()
+            ft_list = [default_type] if default_type else []
+        else:
+            default_type = row["default_fault_type"] or ""
+            ft_list = _parse_common_faults(row["fault_types"])
+            if not ft_list and default_type:
+                ft_list = [default_type]
         conn.execute(
-            "UPDATE devices SET name = ?, active = ?, sort = ?, common_faults = ?, default_fault_type = ? WHERE id = ?",
-            (name, active, sort, json.dumps(faults, ensure_ascii=False), default_type, item_id),
+            "UPDATE devices SET name = ?, active = ?, sort = ?, common_faults = ?, default_fault_type = ?, fault_types = ? WHERE id = ?",
+            (
+                name,
+                active,
+                sort,
+                json.dumps(faults, ensure_ascii=False),
+                default_type,
+                json.dumps(ft_list, ensure_ascii=False),
+                item_id,
+            ),
         )
     else:
+        old_name = row["name"]
         conn.execute(
             f"UPDATE {table} SET name = ?, active = ?, sort = ? WHERE id = ?",
             (name, active, sort, item_id),
         )
+        if table == "fault_types" and name != old_name:
+            dev_rows = conn.execute(
+                "SELECT id, fault_types, default_fault_type FROM devices"
+            ).fetchall()
+            for dev in dev_rows:
+                cur_list = _parse_common_faults(dev["fault_types"])
+                changed = False
+                new_list = []
+                for ft in cur_list:
+                    repl = name if ft == old_name else ft
+                    if repl != ft:
+                        changed = True
+                    if repl not in new_list:
+                        new_list.append(repl)
+                new_default = dev["default_fault_type"] or ""
+                if new_default == old_name:
+                    new_default = name
+                    changed = True
+                if changed:
+                    conn.execute(
+                        "UPDATE devices SET fault_types = ?, default_fault_type = ? WHERE id = ?",
+                        (json.dumps(new_list, ensure_ascii=False), new_default, dev["id"]),
+                    )
     conn.commit()
     return {"ok": True}
 

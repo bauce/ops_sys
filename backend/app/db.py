@@ -127,6 +127,23 @@ DEFAULT_DEVICE_FAULTS = {
     ),
 }
 
+DEFAULT_DEVICE_FAULT_TYPES = {
+    "台式电脑": ["电脑/终端故障", "软件使用问题", "网络无法访问"],
+    "笔记本电脑": ["电脑/终端故障", "网络无法访问", "软件使用问题"],
+    "打印机": ["打印机/复印机故障", "网络无法访问"],
+    "复印机": ["打印机/复印机故障", "网络无法访问"],
+    "投影仪": ["投影/会议设备故障"],
+    "显示器": ["电脑/终端故障"],
+    "网络交换机": ["网络无法访问"],
+    "无线 AP": ["网络无法访问"],
+    "路由器": ["网络无法访问"],
+    "电话机": ["电话故障"],
+    "门禁设备": ["门禁/监控故障"],
+    "监控摄像头": ["门禁/监控故障", "网络无法访问"],
+    "服务器": ["服务器/系统故障", "网络无法访问", "软件使用问题"],
+    "UPS 电源": ["其他"],
+}
+
 DEFAULT_CATEGORIES = [
     # (名称, 编号前缀, 排序)
     ("线材", "XC", 1),
@@ -844,7 +861,8 @@ def _schema_statements(dialect: str) -> list:
                 sort INT NOT NULL DEFAULT 0,
                 active INT NOT NULL DEFAULT 1,
                 common_faults LONGTEXT,
-                default_fault_type VARCHAR(191) DEFAULT ''
+                default_fault_type VARCHAR(191) DEFAULT '',
+                fault_types LONGTEXT
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
             """CREATE TABLE IF NOT EXISTS transfers (
                 id INT AUTO_INCREMENT PRIMARY KEY,
@@ -1072,7 +1090,8 @@ def _schema_statements(dialect: str) -> list:
                 sort INTEGER NOT NULL DEFAULT 0,
                 active INTEGER NOT NULL DEFAULT 1,
                 common_faults TEXT DEFAULT '[]',
-                default_fault_type TEXT DEFAULT ''
+                default_fault_type TEXT DEFAULT '',
+                fault_types TEXT DEFAULT '[]'
             )""",
             """CREATE TABLE IF NOT EXISTS transfers (
                 id SERIAL PRIMARY KEY,
@@ -1295,7 +1314,8 @@ def _schema_statements(dialect: str) -> list:
             sort INTEGER NOT NULL DEFAULT 0,
             active INTEGER NOT NULL DEFAULT 1,
             common_faults TEXT DEFAULT '[]',
-            default_fault_type TEXT DEFAULT ''
+            default_fault_type TEXT DEFAULT '',
+            fault_types TEXT DEFAULT '[]'
         )""",
         """CREATE TABLE IF NOT EXISTS transfers (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1404,7 +1424,7 @@ def _seed_dict(conn: CompatConnection, table: str, names) -> None:
 
 
 def _seed_device_faults(conn: CompatConnection) -> None:
-    """为默认常用设备补充常见故障现象与默认故障类型，不覆盖已有自定义内容。"""
+    """为默认常用设备补充常见故障现象与默认故障类型列表，不覆盖已有自定义内容。"""
     for name, (default_type, faults) in DEFAULT_DEVICE_FAULTS.items():
         row = conn.execute(
             "SELECT id, common_faults, default_fault_type FROM devices WHERE name = ?",
@@ -1428,6 +1448,31 @@ def _seed_device_faults(conn: CompatConnection) -> None:
                 "UPDATE devices SET default_fault_type = ? WHERE id = ?",
                 (default_type, row["id"]),
             )
+
+    rows = conn.execute(
+        "SELECT id, name, default_fault_type, fault_types FROM devices"
+    ).fetchall()
+    for row in rows:
+        cur_types_raw = (row["fault_types"] or "").strip()
+        if cur_types_raw not in ("", "[]"):
+            continue
+        cur_default = (row["default_fault_type"] or "").strip()
+        if row["name"] in DEFAULT_DEVICE_FAULT_TYPES:
+            types_list = list(DEFAULT_DEVICE_FAULT_TYPES[row["name"]])
+            if cur_default and cur_default not in types_list:
+                types_list.insert(0, cur_default)
+        elif cur_default:
+            types_list = [cur_default]
+        else:
+            continue
+        conn.execute(
+            "UPDATE devices SET fault_types = ?, default_fault_type = ? WHERE id = ?",
+            (
+                json.dumps(types_list, ensure_ascii=False),
+                types_list[0] if types_list else "",
+                row["id"],
+            ),
+        )
 
 
 def _seed_categories(conn: CompatConnection) -> None:
@@ -1475,6 +1520,7 @@ def migrate(conn: CompatConnection) -> None:
     _ensure_column(conn, "tickets", "asset_id", "INTEGER", mysql_decl="INT NULL")
     _ensure_column(conn, "devices", "common_faults", "TEXT DEFAULT '[]'", mysql_decl="LONGTEXT")
     _ensure_column(conn, "devices", "default_fault_type", "TEXT DEFAULT ''", mysql_decl="VARCHAR(191) DEFAULT ''")
+    _ensure_column(conn, "devices", "fault_types", "TEXT DEFAULT '[]'", mysql_decl="LONGTEXT")
     _ensure_column(conn, "rooms", "importance", "TEXT DEFAULT '普通'", mysql_decl="VARCHAR(32) DEFAULT '普通'")
     _ensure_column(conn, "materials", "measure_mode", "TEXT DEFAULT 'quantity'", mysql_decl="VARCHAR(32) DEFAULT 'quantity'")
     try:

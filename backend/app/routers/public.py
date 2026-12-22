@@ -125,9 +125,10 @@ def meta(conn: sqlite3.Connection = Depends(get_db)):
         )
     ]
     device_rows = conn.execute(
-        "SELECT id, name, common_faults, default_fault_type FROM devices"
+        "SELECT id, name, common_faults, default_fault_type, fault_types FROM devices"
         " WHERE active = 1 ORDER BY sort, id"
     ).fetchall()
+    active_ft_set = set(fault_types)
     devices = [r["name"] for r in device_rows]
     device_items = []
     for r in device_rows:
@@ -137,11 +138,22 @@ def meta(conn: sqlite3.Connection = Depends(get_db)):
                 cf = []
         except (TypeError, ValueError):
             cf = []
+        try:
+            ft = json.loads(r["fault_types"] or "[]")
+            if not isinstance(ft, list):
+                ft = []
+        except (TypeError, ValueError):
+            ft = []
+        ft_clean = [str(x).strip() for x in ft if str(x).strip() in active_ft_set]
+        default_ft = (r["default_fault_type"] or "").strip()
+        if not ft_clean and default_ft and default_ft in active_ft_set:
+            ft_clean = [default_ft]
         device_items.append({
             "id": r["id"],
             "name": r["name"],
             "common_faults": [str(x).strip() for x in cf if str(x).strip()],
-            "default_fault_type": (r["default_fault_type"] or "").strip(),
+            "default_fault_type": ft_clean[0] if ft_clean else (default_ft if default_ft in active_ft_set else ""),
+            "fault_types": ft_clean,
         })
     rooms = [
         {

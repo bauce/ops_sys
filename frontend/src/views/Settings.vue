@@ -10,7 +10,7 @@
     <el-tabs v-model="activeTab" class="settings-tabs">
       <!-- 故障类型 / 常用设备 -->
       <el-tab-pane label="故障类型与设备" name="dicts">
-        <div class="two-col" style="align-items: start">
+        <div class="dicts-grid" style="align-items: start">
           <div class="section-card">
             <div class="card-title">
               <span>故障类型</span>
@@ -38,15 +38,33 @@
           <div class="section-card">
             <div class="card-title">
               <span>常用设备</span>
-              <span class="muted" style="font-size: 12px">报障页快捷选择</span>
+              <div class="gap-8">
+                <span class="muted" style="font-size: 12px">可配置对应故障类型与常见现象</span>
+                <el-button type="primary" size="small" :icon="Plus" @click="openDeviceEdit()">新增设备</el-button>
+              </div>
             </div>
             <div class="gap-8" style="margin-bottom: 12px">
               <el-input v-model="newDevice" placeholder="新增设备名称" maxlength="30" @keyup.enter="addDict('devices')" />
               <el-button type="primary" @click="addDict('devices')">添加</el-button>
             </div>
-            <el-table :data="devices" size="small" max-height="420">
-              <el-table-column prop="name" label="名称" width="120" />
-              <el-table-column label="常见故障现象" min-width="180">
+            <el-table :data="devices" size="small" max-height="460">
+              <el-table-column prop="name" label="名称" width="110" />
+              <el-table-column label="对应故障类型" min-width="150">
+                <template #default="{ row }">
+                  <template v-if="row.fault_types?.length">
+                    <el-tag
+                      v-for="ft in row.fault_types"
+                      :key="ft"
+                      size="small"
+                      type="primary"
+                      effect="light"
+                      style="margin: 2px 4px 2px 0"
+                    >{{ ft }}</el-tag>
+                  </template>
+                  <span v-else class="muted" style="font-size: 12px">全部通用</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="常见故障现象" min-width="170">
                 <template #default="{ row }">
                   <template v-if="row.common_faults?.length">
                     <el-tag
@@ -537,16 +555,25 @@
       </template>
     </el-dialog>
 
-    <!-- 编辑常用设备与常见故障现象 -->
-    <el-dialog v-model="deviceEditVisible" title="编辑常用设备" width="520px" align-center>
+    <!-- 新增/编辑常用设备 -->
+    <el-dialog v-model="deviceEditVisible" :title="deviceForm.id ? '编辑常用设备' : '新增常用设备'" width="540px" align-center>
       <el-form label-position="top">
         <el-form-item label="设备名称" required>
-          <el-input v-model="deviceForm.name" maxlength="30" />
+          <el-input v-model="deviceForm.name" maxlength="30" placeholder="如：激光打印机" />
         </el-form-item>
-        <el-form-item label="默认故障类型">
-          <el-select v-model="deviceForm.default_fault_type" clearable placeholder="报障时自动选中，可留空" style="width: 100%">
-            <el-option v-for="f in faultTypes" :key="f.id" :label="f.name" :value="f.name" />
+        <el-form-item label="对应故障类型（可多选）">
+          <el-select
+            v-model="deviceForm.fault_types"
+            multiple
+            clearable
+            placeholder="留空则报障页展示全部故障类型"
+            style="width: 100%"
+          >
+            <el-option v-for="f in activeFaultTypeOptions" :key="f.id" :label="f.name" :value="f.name" />
           </el-select>
+          <div class="muted" style="font-size: 12px; margin-top: 4px">
+            报障界面选中该设备后，故障类型仅展示这里配置的项，第一项为默认选中
+          </div>
         </el-form-item>
         <el-form-item label="常见故障现象（每行一条）">
           <el-input
@@ -657,7 +684,8 @@ const roleDialogTitle = computed(() => {
   return roleForm.id ? '编辑角色' : '新增角色'
 })
 const deviceEditVisible = ref(false)
-const deviceForm = reactive({ id: null, name: '', default_fault_type: '', common_faults_text: '' })
+const deviceForm = reactive({ id: null, name: '', fault_types: [], common_faults_text: '' })
+const activeFaultTypeOptions = computed(() => faultTypes.value.filter((f) => f.active))
 
 onMounted(async () => {
   await Promise.all([loadDicts(), loadCategories()])
@@ -701,10 +729,12 @@ async function toggleDict(kind, row, value) {
 }
 
 function openDeviceEdit(row) {
-  deviceForm.id = row.id
-  deviceForm.name = row.name
-  deviceForm.default_fault_type = row.default_fault_type || ''
-  deviceForm.common_faults_text = (row.common_faults || []).join('\n')
+  deviceForm.id = row?.id || null
+  deviceForm.name = row?.name || ''
+  deviceForm.fault_types = row?.fault_types?.length
+    ? [...row.fault_types]
+    : (row?.default_fault_type ? [row.default_fault_type] : [])
+  deviceForm.common_faults_text = (row?.common_faults || []).join('\n')
   deviceEditVisible.value = true
 }
 
@@ -718,13 +748,18 @@ async function saveDeviceEdit() {
     .split(/[\r\n]+/)
     .map((s) => s.trim())
     .filter(Boolean)
+  const payload = {
+    name,
+    fault_types: deviceForm.fault_types,
+    common_faults,
+  }
   submitting.value = true
   try {
-    await api.updateDict('devices', deviceForm.id, {
-      name,
-      default_fault_type: deviceForm.default_fault_type || '',
-      common_faults,
-    })
+    if (deviceForm.id) {
+      await api.updateDict('devices', deviceForm.id, payload)
+    } else {
+      await api.createDict('devices', payload)
+    }
     ElMessage.success('已保存')
     deviceEditVisible.value = false
     await loadDicts()
@@ -1163,5 +1198,15 @@ async function toggleActive(row, value) {
 <style scoped>
 .settings-tabs :deep(.el-tabs__header) {
   margin-bottom: 16px;
+}
+.dicts-grid {
+  display: grid;
+  grid-template-columns: 1fr 1.9fr;
+  gap: 16px;
+}
+@media (max-width: 960px) {
+  .dicts-grid {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

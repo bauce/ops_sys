@@ -124,11 +124,22 @@
             </el-form-item>
 
             <el-form-item label="故障类型" prop="fault_type">
-              <el-select v-model="form.fault_type" size="large" placeholder="请选择故障类型" style="width: 100%">
-                <el-option v-for="t in faultTypes" :key="t" :label="t" :value="t" />
-              </el-select>
-              <div v-if="matchedDevice && matchedDevice.default_fault_type" class="field-tip">
-                已按所选设备自动匹配，可调整
+              <div style="width: 100%">
+                <div v-if="isFaultTypeFiltered && availableFaultTypes.length >= 2" class="quick-chips" style="margin-bottom: 8px">
+                  <span
+                    v-for="t in availableFaultTypes"
+                    :key="t"
+                    class="chip"
+                    :class="{ active: form.fault_type === t }"
+                    @click="form.fault_type = t"
+                  >{{ t }}</span>
+                </div>
+                <el-select v-model="form.fault_type" size="large" placeholder="请选择故障类型" style="width: 100%">
+                  <el-option v-for="t in availableFaultTypes" :key="t" :label="t" :value="t" />
+                </el-select>
+                <div v-if="isFaultTypeFiltered" class="field-tip">
+                  已按所选设备筛选对应故障类型
+                </div>
               </div>
             </el-form-item>
 
@@ -262,11 +273,29 @@ const selectedRoom = computed(() => rooms.value.find((r) => r.id === form.room_i
 const isScannedRoom = computed(() => scannedRoom.value && form.room_id === scannedRoom.value.id)
 const quickDevices = computed(() => {
   if (deviceItems.value.length) return deviceItems.value
-  return devices.value.map((name) => ({ name, common_faults: [], default_fault_type: '' }))
+  return devices.value.map((name) => ({ name, common_faults: [], default_fault_type: '', fault_types: [] }))
 })
 const matchedDevice = computed(
   () => deviceItems.value.find((d) => d.name === form.device.trim()) || null
 )
+const isFaultTypeFiltered = computed(
+  () => !!(matchedDevice.value && matchedDevice.value.fault_types?.length)
+)
+const availableFaultTypes = computed(() => {
+  if (isFaultTypeFiltered.value) return matchedDevice.value.fault_types
+  return faultTypes.value
+})
+
+function syncFaultTypeForDevice(hit) {
+  if (!hit) return
+  if (hit.fault_types?.length) {
+    if (!hit.fault_types.includes(form.fault_type)) {
+      form.fault_type = hit.fault_types[0]
+    }
+  } else if (hit.default_fault_type) {
+    form.fault_type = hit.default_fault_type
+  }
+}
 
 watch(
   () => form.device,
@@ -274,9 +303,7 @@ watch(
     if ((val || '').trim() !== (oldVal || '').trim()) {
       selectedFaults.value = []
       const hit = deviceItems.value.find((d) => d.name === (val || '').trim())
-      if (hit && hit.default_fault_type) {
-        form.fault_type = hit.default_fault_type
-      }
+      syncFaultTypeForDevice(hit)
     }
   }
 )
@@ -284,7 +311,11 @@ watch(
 function pickDevice(item) {
   form.device = item.name
   selectedFaults.value = []
-  form.fault_type = item.default_fault_type || '其他'
+  if (item.fault_types?.length) {
+    form.fault_type = item.fault_types[0]
+  } else {
+    form.fault_type = item.default_fault_type || '其他'
+  }
 }
 
 function toggleFault(fault) {
