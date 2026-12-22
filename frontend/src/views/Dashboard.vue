@@ -72,7 +72,7 @@
           <el-table-column prop="contact_name" label="报障人" width="90" />
           <el-table-column label="期望上门" width="122">
             <template #default="{ row }">
-              <span style="font-size: 12px; color: #2f6feb; white-space: nowrap">{{ row.expect_time || '立即上门' }}</span>
+              <span style="font-size: 12px; color: #2f6feb; white-space: nowrap">{{ row.expect_time || (row.source === 'self' ? '—' : '立即上门') }}</span>
             </template>
           </el-table-column>
           <el-table-column label="提交时间" width="104">
@@ -95,7 +95,7 @@
             <div class="m-card-title">{{ row.device }}</div>
             <div class="m-card-sub">{{ row.location }}</div>
             <div class="m-card-row"><span class="label">报障人</span><span class="value">{{ row.contact_name }}</span></div>
-            <div class="m-card-row"><span class="label">期望上门</span><span class="value" style="color: #2f6feb">{{ row.expect_time || '立即上门' }}</span></div>
+            <div class="m-card-row"><span class="label">期望上门</span><span class="value" style="color: #2f6feb">{{ row.expect_time || (row.source === 'self' ? '—' : '立即上门') }}</span></div>
             <div class="m-card-actions">
               <el-button size="small" type="primary" @click.stop="openAccept(row)">受理</el-button>
             </div>
@@ -247,30 +247,50 @@
       </template>
     </el-dialog>
 
-    <el-dialog v-model="selfVisible" title="自主报障录入" width="min(640px, 95vw)" align-center>
-      <el-form label-position="top">
-        <el-form-item label="关联设备台账（选填，选中后自动带出设备与地点）">
-          <el-select
-            v-model="selfForm.asset_id"
-            filterable
-            clearable
-            placeholder="搜索资产编号、名称、型号或位置"
-            style="width: 100%"
-            :loading="assetsLoading"
-            @change="onPickAsset"
-          >
-            <el-option
-              v-for="a in assetOptions"
-              :key="a.id"
-              :label="`${a.code} · ${a.name}${a.brand_model ? ' (' + a.brand_model + ')' : ''}${a.location ? ' · ' + a.location : ''}`"
-              :value="a.id"
-            />
-          </el-select>
-        </el-form-item>
+    <el-dialog v-model="selfVisible" title="自主报障录入" width="min(680px, 95vw)" align-center>
+      <el-form label-position="top" class="self-form">
+        <el-row :gutter="12">
+          <el-col :xs="24" :sm="12">
+            <el-form-item label="关联设备台账（选填）">
+              <el-select
+                v-model="selfForm.asset_id"
+                filterable
+                clearable
+                placeholder="搜索编号/名称/型号，自动带出"
+                style="width: 100%"
+                :loading="assetsLoading"
+                @change="onPickAsset"
+              >
+                <el-option
+                  v-for="a in assetOptions"
+                  :key="a.id"
+                  :label="`${a.code} · ${a.name}${a.brand_model ? ' (' + a.brand_model + ')' : ''}${a.location ? ' · ' + a.location : ''}`"
+                  :value="a.id"
+                />
+              </el-select>
+            </el-form-item>
+          </el-col>
+          <el-col :xs="24" :sm="12">
+            <el-form-item label="报障地点" required>
+              <el-autocomplete
+                v-model="selfForm.location"
+                :fetch-suggestions="suggestRooms"
+                placeholder="选择房间或直接输入地点"
+                style="width: 100%"
+                @select="onPickSelfRoom"
+                @input="selfForm.room_id = null"
+              >
+                <template #default="{ item }">
+                  <span>{{ item.value }}</span>
+                </template>
+              </el-autocomplete>
+            </el-form-item>
+          </el-col>
+        </el-row>
 
         <el-form-item label="故障设备" required>
           <el-input v-model="selfForm.device" placeholder="可点击下方常用设备，或直接输入设备名称" clearable />
-          <div v-if="deviceItems.length" class="quick-chips" style="margin-top: 8px">
+          <div v-if="deviceItems.length" class="quick-chips compact-chips">
             <span
               v-for="d in deviceItems"
               :key="d.name"
@@ -281,9 +301,9 @@
           </div>
         </el-form-item>
 
-        <el-form-item v-if="selfMatchedDevice && selfMatchedDevice.common_faults.length" label="常见故障现象（可多选，也可下方手填）">
+        <el-form-item v-if="selfMatchedDevice && selfMatchedDevice.common_faults.length" label="常见故障现象（可多选或手填）">
           <div style="width: 100%">
-            <div class="quick-chips" style="margin-bottom: 8px">
+            <div class="quick-chips compact-chips" style="margin-bottom: 6px">
               <span
                 v-for="f in selfMatchedDevice.common_faults"
                 :key="f"
@@ -315,118 +335,79 @@
         </el-form-item>
 
         <el-row :gutter="12">
-          <el-col :span="12">
+          <el-col :xs="24" :sm="12">
+            <el-form-item label="现场图片（最多 6 张，≤10MB）">
+              <div style="width: 100%">
+                <div class="media-grid">
+                  <div v-for="(url, i) in selfForm.photos" :key="url + i" class="media-item">
+                    <img :src="url" alt="现场图片" />
+                    <span class="media-del" @click="selfForm.photos.splice(i, 1)">×</span>
+                  </div>
+                  <div v-if="selfForm.photos.length < 6" class="media-add" @click="pickSelfPhotos">
+                    <span class="plus">＋</span>
+                    <span>{{ uploadingPhoto ? '上传中' : '图片' }}</span>
+                  </div>
+                </div>
+                <input
+                  ref="selfPhotoInput"
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  style="display: none"
+                  @change="onSelfPhotos"
+                />
+              </div>
+            </el-form-item>
+          </el-col>
+          <el-col :xs="24" :sm="12">
+            <el-form-item label="现场视频（最多 2 个，≤50MB）">
+              <div style="width: 100%">
+                <div class="media-grid">
+                  <div v-for="(url, i) in selfForm.videos" :key="url + i" class="video-item">
+                    <video :src="url" controls preload="metadata" playsinline class="self-video"></video>
+                    <span class="media-del" @click="selfForm.videos.splice(i, 1)">×</span>
+                  </div>
+                  <div v-if="selfForm.videos.length < 2" class="media-add" @click="pickSelfVideos">
+                    <span class="plus">＋</span>
+                    <span>{{ uploadingVideo ? '上传中' : '视频' }}</span>
+                  </div>
+                </div>
+                <input
+                  ref="selfVideoInput"
+                  type="file"
+                  accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov"
+                  multiple
+                  style="display: none"
+                  @change="onSelfVideos"
+                />
+              </div>
+            </el-form-item>
+          </el-col>
+        </el-row>
+
+        <el-row :gutter="12">
+          <el-col :xs="24" :sm="8">
             <el-form-item label="故障类型" required>
               <el-select v-model="selfForm.fault_type" placeholder="请选择" style="width: 100%">
                 <el-option v-for="t in faultTypes" :key="t" :label="t" :value="t" />
               </el-select>
             </el-form-item>
           </el-col>
-          <el-col :span="12">
-            <el-form-item label="报障地点" required>
-              <el-autocomplete
-                v-model="selfForm.location"
-                :fetch-suggestions="suggestRooms"
-                placeholder="选择房间或直接输入地点"
-                style="width: 100%"
-                @select="onPickSelfRoom"
-                @input="selfForm.room_id = null"
-              >
-                <template #default="{ item }">
-                  <span>{{ item.value }}</span>
-                </template>
-              </el-autocomplete>
+          <el-col :xs="24" :sm="8">
+            <el-form-item label="报障人" required>
+              <el-select v-model="selfForm.reporter_staff_id" filterable placeholder="选择系统用户" style="width: 100%">
+                <el-option v-for="u in allStaff" :key="u.id" :label="`${u.name}（${u.role_text}）`" :value="u.id" />
+              </el-select>
             </el-form-item>
           </el-col>
-        </el-row>
-
-        <el-form-item label="现场图片（选填，最多 6 张，单张不超过 10MB）">
-          <div style="width: 100%">
-            <div class="media-grid">
-              <div v-for="(url, i) in selfForm.photos" :key="url + i" class="media-item">
-                <img :src="url" alt="现场图片" />
-                <span class="media-del" @click="selfForm.photos.splice(i, 1)">×</span>
-              </div>
-              <div v-if="selfForm.photos.length < 6" class="media-add" @click="pickSelfPhotos">
-                <span class="plus">＋</span>
-                <span>{{ uploadingPhoto ? '上传中...' : '上传图片' }}</span>
-              </div>
-            </div>
-            <input
-              ref="selfPhotoInput"
-              type="file"
-              accept="image/*"
-              multiple
-              style="display: none"
-              @change="onSelfPhotos"
-            />
-          </div>
-        </el-form-item>
-
-        <el-form-item label="现场视频（选填，最多 2 个，支持 MP4/WebM/MOV，单个不超过 50MB）">
-          <div style="width: 100%">
-            <div class="media-grid">
-              <div v-for="(url, i) in selfForm.videos" :key="url + i" class="video-item">
-                <video :src="url" controls preload="metadata" playsinline class="self-video"></video>
-                <span class="media-del" @click="selfForm.videos.splice(i, 1)">×</span>
-              </div>
-              <div v-if="selfForm.videos.length < 2" class="media-add" @click="pickSelfVideos">
-                <span class="plus">＋</span>
-                <span>{{ uploadingVideo ? '上传中...' : '上传视频' }}</span>
-              </div>
-            </div>
-            <input
-              ref="selfVideoInput"
-              type="file"
-              accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov"
-              multiple
-              style="display: none"
-              @change="onSelfVideos"
-            />
-          </div>
-        </el-form-item>
-
-        <el-row :gutter="12">
-          <el-col :span="12">
-            <el-form-item label="报障人">
-              <el-input v-model="selfForm.contact_name" placeholder="默认当前登录人员" />
-            </el-form-item>
-          </el-col>
-          <el-col :span="12">
-            <el-form-item label="联系电话">
-              <el-input v-model="selfForm.contact_phone" placeholder="选填，默认本人电话" />
-            </el-form-item>
-          </el-col>
-        </el-row>
-
-        <el-row :gutter="12">
-          <el-col :span="12">
-            <el-form-item label="期待上门时间">
-              <div style="width: 100%">
-                <el-select v-model="selfForm.expect_mode" style="width: 100%">
-                  <el-option label="立即上门" value="asap" />
-                  <el-option label="指定时间" value="custom" />
-                </el-select>
-                <el-date-picker
-                  v-if="selfForm.expect_mode === 'custom'"
-                  v-model="selfForm.expect_time"
-                  type="datetime"
-                  placeholder="选择时间点"
-                  format="YYYY-MM-DD HH:mm"
-                  :disabled-date="disabledManualDate"
-                  style="width: 100%; margin-top: 8px"
-                />
-              </div>
-            </el-form-item>
-          </el-col>
-          <el-col :span="12">
+          <el-col :xs="24" :sm="8">
             <el-form-item v-if="canDispatch" label="指派处理人（可选）">
               <el-select v-model="selfForm.assignee_id" placeholder="留空则待受理" clearable style="width: 100%">
                 <el-option v-for="u in engineers" :key="u.id" :label="`${u.name}（${u.role_text}）`" :value="u.id" />
               </el-select>
             </el-form-item>
             <el-form-item v-else label="处理方式">
-              <el-checkbox v-model="selfForm.take_self" style="margin-top: 4px">由我直接接单处理</el-checkbox>
+              <el-checkbox v-model="selfForm.take_self" style="margin-top: 2px">由我直接接单处理</el-checkbox>
             </el-form-item>
           </el-col>
         </el-row>
@@ -438,7 +419,7 @@
           :loading="submitting"
           :disabled="uploadingPhoto || uploadingVideo"
           @click="doSelf"
-        >提交报障</el-button>
+        >提交记录</el-button>
       </template>
     </el-dialog>
 
@@ -476,6 +457,7 @@ const stats = ref({
   low_stock: 0, top_rooms: [], fault_types: [],
 })
 const pending = ref([])
+const allStaff = ref([])
 const engineers = ref([])
 const faultTypes = ref([])
 const deviceItems = ref([])
@@ -498,8 +480,8 @@ const uploadingPhoto = ref(false)
 const uploadingVideo = ref(false)
 const selfForm = reactive({
   asset_id: null, location: '', room_id: null, device: '', fault_type: '',
-  description: '', contact_name: '', contact_phone: '', expect_mode: 'asap',
-  expect_time: null, photos: [], videos: [], assignee_id: null, take_self: false,
+  description: '', reporter_staff_id: null, photos: [], videos: [],
+  assignee_id: null, take_self: false,
 })
 const manualMatchedDevice = computed(() => findMatchedDevice(manual.device))
 const selfMatchedDevice = computed(() => findMatchedDevice(selfForm.device))
@@ -532,7 +514,8 @@ async function load() {
     ])
     stats.value = ov
     pending.value = list.items
-    engineers.value = users.items.filter((u) => u.active && (u.roles || [u.role]).includes('engineer'))
+    allStaff.value = users.items.filter((u) => u.active)
+    engineers.value = allStaff.value.filter((u) => (u.roles || [u.role]).includes('engineer'))
   } catch (e) {
     ElMessage.error(e.message)
   }
@@ -675,15 +658,6 @@ watch(
 )
 
 watch(
-  () => selfForm.expect_mode,
-  (mode) => {
-    if (mode === 'custom' && !selfForm.expect_time) {
-      selfForm.expect_time = defaultExpectTime()
-    }
-  }
-)
-
-watch(
   () => manual.device,
   (val, oldVal) => {
     if ((val || '').trim() !== (oldVal || '').trim()) {
@@ -727,10 +701,7 @@ function openSelf() {
     device: '',
     fault_type: '',
     description: '',
-    contact_name: auth.staff?.name || '',
-    contact_phone: auth.staff?.phone || '',
-    expect_mode: 'asap',
-    expect_time: null,
+    reporter_staff_id: auth.staff?.id || null,
     photos: [],
     videos: [],
     assignee_id: null,
@@ -854,15 +825,9 @@ async function doSelf() {
     ElMessage.warning('请选择常见故障现象或手动填写故障现象')
     return
   }
-  if (selfForm.expect_mode === 'custom') {
-    if (!selfForm.expect_time) {
-      ElMessage.warning('请选择指定的上门时间')
-      return
-    }
-    if (new Date(selfForm.expect_time).getTime() < Date.now() - 60000) {
-      ElMessage.warning('上门时间不能早于当前时间')
-      return
-    }
+  if (!selfForm.reporter_staff_id) {
+    ElMessage.warning('请选择报障人')
+    return
   }
   submitting.value = true
   try {
@@ -876,11 +841,7 @@ async function doSelf() {
       device: selfForm.device.trim(),
       fault_type: selfForm.fault_type,
       description: fullDesc,
-      contact_name: selfForm.contact_name.trim(),
-      contact_phone: selfForm.contact_phone.trim(),
-      expect_time: selfForm.expect_mode === 'asap'
-        ? '立即上门'
-        : (formatDateTime(selfForm.expect_time) || '立即上门'),
+      reporter_staff_id: selfForm.reporter_staff_id,
       photos: selfForm.photos,
       videos: selfForm.videos,
       assignee_id: assigneeIdVal,
@@ -968,15 +929,31 @@ async function doAccept() {
   color: #2f6feb;
   font-weight: 600;
 }
+.self-form :deep(.el-form-item) {
+  margin-bottom: 12px;
+}
+.self-form :deep(.el-form-item__label) {
+  margin-bottom: 4px;
+  line-height: 1.3;
+  font-size: 12.5px;
+}
+.compact-chips {
+  margin-top: 6px;
+  gap: 6px;
+}
+.compact-chips .chip {
+  padding: 3px 9px;
+  font-size: 12px;
+}
 .media-grid {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
 }
 .media-item {
   position: relative;
-  width: 84px;
-  height: 84px;
+  width: 62px;
+  height: 62px;
   border-radius: 8px;
   overflow: hidden;
   border: 1px solid var(--line);
@@ -989,8 +966,8 @@ async function doAccept() {
 }
 .video-item {
   position: relative;
-  width: 190px;
-  height: 112px;
+  width: 112px;
+  height: 62px;
   border-radius: 8px;
   overflow: hidden;
   border: 1px solid var(--line);
@@ -1004,22 +981,22 @@ async function doAccept() {
 }
 .media-del {
   position: absolute;
-  top: 4px;
-  right: 4px;
-  width: 20px;
-  height: 20px;
+  top: 2px;
+  right: 2px;
+  width: 18px;
+  height: 18px;
   border-radius: 50%;
-  background: rgba(0, 0, 0, 0.6);
+  background: rgba(0, 0, 0, 0.62);
   color: #fff;
   display: grid;
   place-items: center;
-  font-size: 13px;
+  font-size: 12px;
   line-height: 1;
   cursor: pointer;
 }
 .media-add {
-  width: 84px;
-  height: 84px;
+  width: 62px;
+  height: 62px;
   border-radius: 8px;
   border: 1px dashed #c7d2e5;
   background: #f8fafd;
@@ -1027,9 +1004,9 @@ async function doAccept() {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 2px;
+  gap: 1px;
   color: var(--ink-3);
-  font-size: 12px;
+  font-size: 11px;
   cursor: pointer;
 }
 .media-add:hover {
@@ -1037,7 +1014,7 @@ async function doAccept() {
   color: var(--brand);
 }
 .media-add .plus {
-  font-size: 20px;
+  font-size: 18px;
   line-height: 1;
 }
 </style>

@@ -56,8 +56,8 @@
         </el-table-column>
         <el-table-column label="期望上门" width="130">
           <template #default="{ row }">
-            <span style="font-size: 12.5px" :style="{ color: row.expect_time === '立即上门' ? '#e6a23c' : '#2f6feb' }">
-              {{ row.expect_time || '立即上门' }}
+            <span style="font-size: 12.5px" :style="{ color: row.expect_time === '立即上门' ? '#e6a23c' : (row.expect_time ? '#2f6feb' : 'var(--ink-3)') }">
+              {{ row.expect_time || (row.source === 'self' ? '—' : '立即上门') }}
             </span>
           </template>
         </el-table-column>
@@ -90,7 +90,8 @@
           <div class="m-ticket-tags">
             <el-tag size="small" effect="plain" type="info">{{ row.fault_type }}</el-tag>
             <el-tag v-if="row.expect_time === '立即上门'" size="small" effect="plain" type="warning">立即上门</el-tag>
-            <el-tag v-else size="small" effect="plain">{{ row.expect_time || '立即上门' }}</el-tag>
+            <el-tag v-else-if="row.expect_time" size="small" effect="plain">{{ row.expect_time }}</el-tag>
+            <el-tag v-else-if="row.source !== 'self'" size="small" effect="plain" type="warning">立即上门</el-tag>
           </div>
           <div class="m-ticket-meta">
             <span>{{ row.contact_name }} · {{ row.contact_phone }}</span>
@@ -158,8 +159,8 @@
           </div>
           <div class="info-item">
             <div class="k">期望上门时间</div>
-            <div class="v" style="color: #2f6feb; font-weight: 600">
-              {{ detail.expect_time || '立即上门' }}
+            <div class="v" :style="{ color: detail.expect_time ? '#2f6feb' : 'var(--ink-3)', fontWeight: detail.expect_time ? 600 : 400 }">
+              {{ detail.expect_time || (detail.source === 'self' ? '—' : '立即上门') }}
             </div>
           </div>
           <div class="info-item">

@@ -339,9 +339,19 @@ def create_self(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
-    contact_name = (payload.contact_name or "").strip() or staff["name"]
-    contact_phone = (payload.contact_phone or "").strip() or (staff.get("phone") or "")
-    expect_time = (payload.expect_time or "").strip()[:60] or "立即上门"
+    if payload.reporter_staff_id:
+        rep = conn.execute(
+            "SELECT id, name, phone FROM staff WHERE id = ? AND active = 1",
+            (payload.reporter_staff_id,),
+        ).fetchone()
+        if not rep:
+            raise HTTPException(status_code=400, detail="所选报障人不存在")
+        contact_name = rep["name"]
+        contact_phone = rep["phone"] or ""
+    else:
+        contact_name = (payload.contact_name or "").strip() or staff["name"]
+        contact_phone = (payload.contact_phone or "").strip() or (staff.get("phone") or "")
+    expect_time = (payload.expect_time or "").strip()[:60]
 
     assignee = None
     if payload.assignee_id:

@@ -149,6 +149,7 @@ class SelfTicketIn(BaseModel):
     description: str = ""
     contact_name: str = ""
     contact_phone: str = ""
+    reporter_staff_id: Optional[int] = None
     expect_time: str = ""
     photos: List[str] = []
     videos: List[str] = []
