@@ -321,7 +321,7 @@
     </el-dialog>
 
     <!-- 提交处理结果 -->
-    <el-dialog v-model="finishVisible" title="提交处理结果" width="560px" align-center>
+    <el-dialog v-model="finishVisible" title="提交处理结果" width="min(560px, 95vw)" align-center>
       <el-form label-position="top">
         <el-form-item label="故障原因">
           <el-input v-model="finishForm.fault_cause" placeholder="如：电源适配器损坏" maxlength="200" />
@@ -524,6 +524,72 @@ async function start() {
     await Promise.all([refreshDetail(), loadList()])
   } catch (e) {
     ElMessage.error(e.message)
+  }
+}
+
+function openFinish() {
+  if (!materialOptions.value.length) loadOptions()
+  finishForm.fault_cause = detail.value.fault_cause || ''
+  finishForm.solve_note = ''
+  finishForm.materials = []
+  noMaterial.value = false
+  finishVisible.value = true
+}
+
+function addMaterial() {
+  finishForm.materials.push({ material_id: null, qty: 1, stock: null })
+}
+
+function onMaterialChange(m) {
+  const opt = materialOptions.value.find((o) => o.id === m.material_id)
+  m.stock = opt ? opt.stock : null
+  if (opt) {
+    m.unit = opt.unit
+    if (opt.measure_mode === 'usage') {
+      m.qty = Math.max(1, Math.round(m.qty || 1))
+    }
+  }
+}
+
+async function doFinish() {
+  if (!finishForm.solve_note.trim()) {
+    ElMessage.warning('请填写处理说明')
+    return
+  }
+  const materials = noMaterial.value
+    ? []
+    : finishForm.materials
+        .filter((m) => m.material_id)
+        .map((m) => ({ material_id: m.material_id, qty: m.qty }))
+  const totals = new Map()
+  for (const m of materials) {
+    if (!m.qty || m.qty <= 0) {
+      ElMessage.warning('物资领用数量必须大于 0')
+      return
+    }
+    totals.set(m.material_id, (totals.get(m.material_id) || 0) + Number(m.qty))
+  }
+  for (const [id, sumQty] of totals.entries()) {
+    const opt = materialOptions.value.find((o) => o.id === id)
+    if (opt && sumQty > opt.stock) {
+      ElMessage.warning(`物资「${opt.name}」库存不足（现有 ${opt.stock}${opt.unit}）`)
+      return
+    }
+  }
+  submitting.value = true
+  try {
+    await api.finishTicket(detail.value.id, {
+      fault_cause: finishForm.fault_cause,
+      solve_note: finishForm.solve_note,
+      materials,
+    })
+    ElMessage.success('处理结果已提交，等待报障人确认')
+    finishVisible.value = false
+    await Promise.all([refreshDetail(), loadList(), loadOptions()])
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    submitting.value = false
   }
 }
 
