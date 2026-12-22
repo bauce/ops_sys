@@ -1002,7 +1002,6 @@ def _schema_statements(dialect: str) -> list:
             "CREATE INDEX IF NOT EXISTS idx_tickets_room ON tickets(room_id)",
             "CREATE INDEX IF NOT EXISTS idx_tickets_assignee ON tickets(assignee_id)",
             "CREATE INDEX IF NOT EXISTS idx_tickets_phone ON tickets(contact_phone)",
-            "CREATE INDEX IF NOT EXISTS idx_tickets_asset ON tickets(asset_id)",
             """CREATE TABLE IF NOT EXISTS ticket_logs (
                 id SERIAL PRIMARY KEY,
                 ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
@@ -1226,7 +1225,6 @@ def _schema_statements(dialect: str) -> list:
         "CREATE INDEX IF NOT EXISTS idx_tickets_room ON tickets(room_id)",
         "CREATE INDEX IF NOT EXISTS idx_tickets_assignee ON tickets(assignee_id)",
         "CREATE INDEX IF NOT EXISTS idx_tickets_phone ON tickets(contact_phone)",
-        "CREATE INDEX IF NOT EXISTS idx_tickets_asset ON tickets(asset_id)",
         """CREATE TABLE IF NOT EXISTS ticket_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,

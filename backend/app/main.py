@@ -85,7 +85,7 @@ def spa(full_path: str):
         return FileResponse(target)
     index = DIST_DIR / "index.html"
     if index.is_file():
-        return FileResponse(index)
+        return FileResponse(index, headers={"Cache-Control": "no-cache"})
     return HTMLResponse(
         "<meta charset='utf-8'><div style='font-family:sans-serif;padding:40px'>"
         "前端尚未构建，请先执行 <code>cd frontend && npm install && npm run build</code>"
