@@ -19,7 +19,8 @@ PUBLIC_FIELDS = (
     "id, code, status, location, device, fault_type, description, contact_name,"
     " contact_phone, expect_time, photos, videos, created_at, accepted_at, started_at,"
     " finished_at, confirm_at, rating, confirm_comment, signature, fault_cause,"
-    " solve_note, room_id, assignee_id, dispatcher_id, reporter_id"
+    " solve_note, final_fault_type, solve_photos, extra_materials,"
+    " room_id, assignee_id, dispatcher_id, reporter_id"
 )
 
 # 简单的内存限流：同一匿名身份 10 分钟内最多查询 20 次
@@ -69,13 +70,27 @@ def public_ticket(conn: sqlite3.Connection, row, is_owner: bool) -> dict:
         data["videos"] = json.loads(data.get("videos") or "[]")
     except (TypeError, ValueError):
         data["videos"] = []
-    data["materials"] = [
-        dict(m)
+    try:
+        data["solve_photos"] = json.loads(data.get("solve_photos") or "[]")
+    except (TypeError, ValueError):
+        data["solve_photos"] = []
+    try:
+        extra_mats = json.loads(data.get("extra_materials") or "[]")
+        if not isinstance(extra_mats, list):
+            extra_mats = []
+    except (TypeError, ValueError):
+        extra_mats = []
+    data["extra_materials"] = [
+        {**m, "is_external": True} for m in extra_mats if isinstance(m, dict)
+    ]
+    stock_mats = [
+        {**dict(m), "is_external": False}
         for m in conn.execute(
             "SELECT material_name, spec, unit, qty FROM ticket_materials WHERE ticket_id = ?",
             (data["id"],),
         )
     ]
+    data["materials"] = stock_mats + data["extra_materials"]
     data["logs"] = [
         dict(m)
         for m in conn.execute(

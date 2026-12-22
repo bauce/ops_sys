@@ -93,6 +93,19 @@ def ticket_detail(conn: sqlite3.Connection, ticket_id: int):
         data["videos"] = json.loads(data.get("videos") or "[]")
     except (TypeError, ValueError):
         data["videos"] = []
+    try:
+        data["solve_photos"] = json.loads(data.get("solve_photos") or "[]")
+    except (TypeError, ValueError):
+        data["solve_photos"] = []
+    try:
+        extra_mats = json.loads(data.get("extra_materials") or "[]")
+        if not isinstance(extra_mats, list):
+            extra_mats = []
+    except (TypeError, ValueError):
+        extra_mats = []
+    data["extra_materials"] = [
+        {**m, "is_external": True} for m in extra_mats if isinstance(m, dict)
+    ]
     data["asset"] = None
     if data.get("asset_id"):
         ast = conn.execute(
@@ -102,14 +115,15 @@ def ticket_detail(conn: sqlite3.Connection, ticket_id: int):
         ).fetchone()
         if ast:
             data["asset"] = dict(ast)
-    data["materials"] = [
-        dict(m)
+    stock_mats = [
+        {**dict(m), "is_external": False}
         for m in conn.execute(
             "SELECT material_id, material_name, spec, unit, qty FROM ticket_materials"
             " WHERE ticket_id = ? ORDER BY id",
             (ticket_id,),
         )
     ]
+    data["materials"] = stock_mats + data["extra_materials"]
     data["logs"] = [
         dict(m)
         for m in conn.execute(

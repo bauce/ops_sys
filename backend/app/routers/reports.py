@@ -86,8 +86,10 @@ def summary(
     faults = [
         {"name": r["fault_type"], "count": r["c"]}
         for r in conn.execute(
-            f"SELECT t.fault_type, COUNT(*) c FROM tickets t WHERE {base}"
-            " GROUP BY t.fault_type ORDER BY c DESC LIMIT 8",
+            f"SELECT COALESCE(NULLIF(t.final_fault_type, ''), t.fault_type) AS fault_type, COUNT(*) c"
+            f" FROM tickets t WHERE {base}"
+            " GROUP BY COALESCE(NULLIF(t.final_fault_type, ''), t.fault_type)"
+            " ORDER BY c DESC LIMIT 8",
             (s, e),
         )
     ]

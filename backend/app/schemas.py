@@ -36,10 +36,20 @@ class MaterialUse(BaseModel):
     qty: float = 1
 
 
+class ExtraMaterialUse(BaseModel):
+    name: str
+    spec: str = ""
+    unit: str = "个"
+    qty: float = 1
+
+
 class FinishIn(BaseModel):
+    final_fault_type: str = ""
     fault_cause: str = ""
     solve_note: str = ""
+    solve_photos: List[str] = []
     materials: List[MaterialUse] = []
+    extra_materials: List[ExtraMaterialUse] = []
 
 
 class RoomIn(BaseModel):

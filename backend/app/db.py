@@ -772,6 +772,9 @@ def _schema_statements(dialect: str) -> list:
                 signature LONGTEXT,
                 fault_cause LONGTEXT,
                 solve_note LONGTEXT,
+                final_fault_type VARCHAR(100) DEFAULT '',
+                solve_photos LONGTEXT,
+                extra_materials LONGTEXT,
                 created_at VARCHAR(32) NOT NULL,
                 updated_at VARCHAR(32) NOT NULL,
                 INDEX idx_tickets_status (status),
@@ -1012,6 +1015,9 @@ def _schema_statements(dialect: str) -> list:
                 signature TEXT DEFAULT '',
                 fault_cause TEXT DEFAULT '',
                 solve_note TEXT DEFAULT '',
+                final_fault_type TEXT DEFAULT '',
+                solve_photos TEXT DEFAULT '[]',
+                extra_materials TEXT DEFAULT '[]',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )""",
@@ -1236,6 +1242,9 @@ def _schema_statements(dialect: str) -> list:
             signature TEXT DEFAULT '',
             fault_cause TEXT DEFAULT '',
             solve_note TEXT DEFAULT '',
+            final_fault_type TEXT DEFAULT '',
+            solve_photos TEXT DEFAULT '[]',
+            extra_materials TEXT DEFAULT '[]',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         )""",
@@ -1518,6 +1527,9 @@ def migrate(conn: CompatConnection) -> None:
     _ensure_column(conn, "tickets", "photos", "TEXT DEFAULT '[]'", mysql_decl="LONGTEXT")
     _ensure_column(conn, "tickets", "videos", "TEXT DEFAULT '[]'", mysql_decl="LONGTEXT")
     _ensure_column(conn, "tickets", "asset_id", "INTEGER", mysql_decl="INT NULL")
+    _ensure_column(conn, "tickets", "final_fault_type", "TEXT DEFAULT ''", mysql_decl="VARCHAR(100) DEFAULT ''")
+    _ensure_column(conn, "tickets", "solve_photos", "TEXT DEFAULT '[]'", mysql_decl="LONGTEXT")
+    _ensure_column(conn, "tickets", "extra_materials", "TEXT DEFAULT '[]'", mysql_decl="LONGTEXT")
     _ensure_column(conn, "devices", "common_faults", "TEXT DEFAULT '[]'", mysql_decl="LONGTEXT")
     _ensure_column(conn, "devices", "default_fault_type", "TEXT DEFAULT ''", mysql_decl="VARCHAR(191) DEFAULT ''")
     _ensure_column(conn, "devices", "fault_types", "TEXT DEFAULT '[]'", mysql_decl="LONGTEXT")

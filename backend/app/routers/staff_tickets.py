@@ -90,7 +90,7 @@ def list_tickets(
         """SELECT t.id, t.code, t.status, t.location, t.device, t.fault_type,
                   t.contact_name, t.contact_phone, t.expect_time, t.created_at,
                   t.accepted_at, t.finished_at, t.rating, t.assignee_id, t.room_id,
-                  t.source, t.asset_id, ast.code AS asset_code, ast.name AS asset_name,
+                  t.source, t.asset_id, t.final_fault_type, ast.code AS asset_code, ast.name AS asset_name,
                   a.name AS assignee_name
            FROM tickets t
            LEFT JOIN staff a ON a.id = t.assignee_id
@@ -162,7 +162,9 @@ def stats_overview(
     fault_types = [
         dict(r)
         for r in conn.execute(
-            "SELECT fault_type, COUNT(*) c FROM tickets GROUP BY fault_type ORDER BY c DESC LIMIT 6"
+            "SELECT COALESCE(NULLIF(final_fault_type, ''), fault_type) AS fault_type, COUNT(*) c"
+            " FROM tickets GROUP BY COALESCE(NULLIF(final_fault_type, ''), fault_type)"
+            " ORDER BY c DESC LIMIT 6"
         )
     ]
     return {
@@ -632,20 +634,51 @@ def finish(
     if not payload.solve_note.strip():
         raise HTTPException(status_code=400, detail="请填写处理说明")
 
-    # 先校验库存，避免扣减到一半失败
+    # 汇总同物资领用总量校验库存，避免多行同物资扣成负库存
+    qty_by_mat = {}
     for use in payload.materials:
         if use.qty <= 0:
             raise HTTPException(status_code=400, detail="物资数量必须大于 0")
+        qty_by_mat[use.material_id] = qty_by_mat.get(use.material_id, 0) + float(use.qty)
+    for mat_id, total_qty in qty_by_mat.items():
         mat = conn.execute(
-            "SELECT * FROM materials WHERE id = ? AND active = 1", (use.material_id,)
+            "SELECT * FROM materials WHERE id = ? AND active = 1", (mat_id,)
         ).fetchone()
         if not mat:
             raise HTTPException(status_code=400, detail="物资不存在或已停用")
-        if mat["stock"] < use.qty:
+        if mat["stock"] < total_qty:
             raise HTTPException(
                 status_code=400,
                 detail=f"物资「{mat['name']}」库存不足（现有 {mat['stock']}{mat['unit']}）",
             )
+
+    solve_photo_urls = []
+    for item in (payload.solve_photos or [])[:MAX_SELF_PHOTOS]:
+        s = (item or "").strip()
+        if not s:
+            continue
+        try:
+            if s.startswith("data:image/"):
+                solve_photo_urls.append(save_data_url(s))
+            else:
+                solve_photo_urls.append(validate_media_url(s, "image"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    extra_mats = []
+    for ex in (payload.extra_materials or []):
+        name = (ex.name or "").strip()
+        if not name:
+            continue
+        if ex.qty <= 0:
+            raise HTTPException(status_code=400, detail=f"库外物资「{name}」数量必须大于 0")
+        extra_mats.append({
+            "material_name": name[:80],
+            "spec": (ex.spec or "").strip()[:80],
+            "unit": (ex.unit or "").strip()[:20] or "个",
+            "qty": float(ex.qty),
+            "is_external": True,
+        })
 
     ts = now()
     for use in payload.materials:
@@ -674,23 +707,33 @@ def finish(
             ),
         )
 
+    final_fault_type = (payload.final_fault_type or "").strip()[:50]
     conn.execute(
-        "UPDATE tickets SET status='pending_confirm', fault_cause=?, solve_note=?,"
-        " finished_at=?, updated_at=?, assignee_id=COALESCE(assignee_id, ?) WHERE id=?",
+        "UPDATE tickets SET status='pending_confirm', final_fault_type=?, fault_cause=?, solve_note=?,"
+        " solve_photos=?, extra_materials=?, finished_at=?, updated_at=?,"
+        " assignee_id=COALESCE(assignee_id, ?) WHERE id=?",
         (
-            payload.fault_cause.strip(), payload.solve_note.strip(), ts, ts,
-            staff["id"], ticket_id,
+            final_fault_type,
+            payload.fault_cause.strip(),
+            payload.solve_note.strip(),
+            json.dumps(solve_photo_urls, ensure_ascii=False),
+            json.dumps(extra_mats, ensure_ascii=False),
+            ts, ts, staff["id"], ticket_id,
         ),
     )
-    used = "、".join(
+    used_parts = [
         f"{m['material_name']}×{m['qty']}" for m in conn.execute(
             "SELECT material_name, qty FROM ticket_materials WHERE ticket_id=?", (ticket_id,)
         )
-    )
-    add_log(
-        conn, ticket_id, staff_actor(staff), "提交处理结果",
-        (payload.solve_note.strip() + (f"；领用物资：{used}" if used else "")),
-    )
+    ]
+    used_parts += [f"{m['material_name']}×{m['qty']}（库外）" for m in extra_mats]
+    used = "、".join(used_parts)
+    log_parts = [payload.solve_note.strip()]
+    if final_fault_type and final_fault_type != t["fault_type"]:
+        log_parts.append(f"最终故障类型：{final_fault_type}")
+    if used:
+        log_parts.append(f"领用物资：{used}")
+    add_log(conn, ticket_id, staff_actor(staff), "提交处理结果", "；".join(log_parts))
     conn.commit()
     return {"ok": True, "status": "pending_confirm", "status_text": "待确认"}
 

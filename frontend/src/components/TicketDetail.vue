@@ -18,7 +18,14 @@
       </div>
       <div class="info-item">
         <div class="k">故障类型</div>
-        <div class="v">{{ ticket.fault_type }}</div>
+        <div class="v">
+          {{ ticket.final_fault_type || ticket.fault_type }}
+          <span
+            v-if="ticket.final_fault_type && ticket.final_fault_type !== ticket.fault_type"
+            class="muted"
+            style="font-size: 12px; font-weight: 400"
+          >（原报：{{ ticket.fault_type }}）</span>
+        </div>
       </div>
       <div class="info-item">
         <div class="k">联系人</div>
@@ -87,10 +94,30 @@
       <div class="note-box">{{ ticket.solve_note }}</div>
     </template>
 
+    <template v-if="ticket.solve_photos && ticket.solve_photos.length">
+      <div style="font-size: 12px; color: var(--ink-3); margin: 12px 0 6px">处理现场照片</div>
+      <div class="photo-list">
+        <el-image
+          v-for="(p, i) in ticket.solve_photos"
+          :key="i"
+          :src="p"
+          :preview-src-list="ticket.solve_photos"
+          :initial-index="i"
+          fit="cover"
+          class="photo-thumb"
+        />
+      </div>
+    </template>
+
     <template v-if="ticket.materials && ticket.materials.length">
       <div style="font-size: 12px; color: var(--ink-3); margin: 14px 0 6px">领用物资</div>
       <el-table :data="ticket.materials" size="small" border>
-        <el-table-column prop="material_name" label="物资" />
+        <el-table-column label="物资" min-width="130">
+          <template #default="{ row }">
+            <span>{{ row.material_name }}</span>
+            <el-tag v-if="row.is_external" size="small" type="warning" effect="light" style="margin-left: 6px">库外</el-tag>
+          </template>
+        </el-table-column>
         <el-table-column prop="spec" label="规格" show-overflow-tooltip />
         <el-table-column label="数量" width="90" align="center">
           <template #default="{ row }">{{ row.qty }} {{ row.unit }}</template>

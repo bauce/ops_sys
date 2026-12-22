@@ -38,7 +38,10 @@
         <el-table-column label="设备 / 故障" min-width="170" show-overflow-tooltip>
           <template #default="{ row }">
             <div>{{ row.device }}</div>
-            <div class="muted" style="font-size: 12px">{{ row.fault_type }}</div>
+            <div class="muted" style="font-size: 12px">
+              {{ row.final_fault_type || row.fault_type }}
+              <span v-if="row.final_fault_type && row.final_fault_type !== row.fault_type">（已修正）</span>
+            </div>
           </template>
         </el-table-column>
         <el-table-column label="报障人" width="120">
@@ -147,7 +150,14 @@
           </div>
           <div class="info-item">
             <div class="k">故障类型</div>
-            <div class="v">{{ detail.fault_type }}</div>
+            <div class="v">
+              {{ detail.final_fault_type || detail.fault_type }}
+              <span
+                v-if="detail.final_fault_type && detail.final_fault_type !== detail.fault_type"
+                class="muted"
+                style="font-size: 12px; font-weight: 400"
+              >（原报：{{ detail.fault_type }}）</span>
+            </div>
           </div>
           <div class="info-item">
             <div class="k">报障人</div>
@@ -241,10 +251,30 @@
           <div class="note-box">{{ detail.solve_note }}</div>
         </template>
 
+        <template v-if="detail.solve_photos?.length">
+          <div class="sub-label">处理现场照片</div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap">
+            <el-image
+              v-for="(p, i) in detail.solve_photos"
+              :key="i"
+              :src="p"
+              :preview-src-list="detail.solve_photos"
+              :initial-index="i"
+              fit="cover"
+              style="width: 100px; height: 100px; border-radius: 8px; border: 1px solid var(--line)"
+            />
+          </div>
+        </template>
+
         <template v-if="detail.materials?.length">
           <div class="sub-label">领用物资</div>
           <el-table :data="detail.materials" size="small" border>
-            <el-table-column prop="material_name" label="物资" />
+            <el-table-column label="物资" min-width="140">
+              <template #default="{ row }">
+                <span>{{ row.material_name }}</span>
+                <el-tag v-if="row.is_external" size="small" type="warning" effect="light" style="margin-left: 6px">库外</el-tag>
+              </template>
+            </el-table-column>
             <el-table-column prop="spec" label="规格" show-overflow-tooltip />
             <el-table-column label="数量" width="90" align="center">
               <template #default="{ row }">{{ row.qty }} {{ row.unit }}</template>
@@ -321,11 +351,39 @@
     </el-dialog>
 
     <!-- 提交处理结果 -->
-    <el-dialog v-model="finishVisible" title="提交处理结果" width="min(560px, 95vw)" align-center>
-      <el-form label-position="top">
-        <el-form-item label="故障原因">
-          <el-input v-model="finishForm.fault_cause" placeholder="如：电源适配器损坏" maxlength="200" />
-        </el-form-item>
+    <el-dialog v-model="finishVisible" title="提交处理结果" width="min(640px, 95vw)" align-center>
+      <div v-if="detail" class="finish-summary">
+        <span class="mono">{{ detail.code }}</span>
+        <span class="sep">·</span>
+        <b>{{ detail.device }}</b>
+        <span class="sep">·</span>
+        <span class="muted">原报类型：{{ detail.fault_type }}</span>
+      </div>
+
+      <el-form label-position="top" class="finish-form">
+        <el-row :gutter="12">
+          <el-col :xs="24" :sm="12">
+            <el-form-item label="最终故障类型（可选择或手动输入）">
+              <el-select
+                v-model="finishForm.final_fault_type"
+                filterable
+                allow-create
+                default-first-option
+                clearable
+                placeholder="选择或输入核实后的故障类型"
+                style="width: 100%"
+              >
+                <el-option v-for="t in faultTypes" :key="t" :label="t" :value="t" />
+              </el-select>
+            </el-form-item>
+          </el-col>
+          <el-col :xs="24" :sm="12">
+            <el-form-item label="故障原因">
+              <el-input v-model="finishForm.fault_cause" placeholder="如：电源适配器损坏" maxlength="200" />
+            </el-form-item>
+          </el-col>
+        </el-row>
+
         <el-form-item label="处理说明" required>
           <el-input
             v-model="finishForm.solve_note"
@@ -336,14 +394,50 @@
             placeholder="说明处理过程与结果，提交后由报障人确认"
           />
         </el-form-item>
-        <el-form-item label="物资使用情况">
+
+        <el-form-item label="处理现场照片（选填，最多 6 张，单张 ≤ 10MB）">
           <div style="width: 100%">
-            <el-checkbox v-model="noMaterial" style="margin-bottom: 8px">
-              本次维修未使用物资
-            </el-checkbox>
-            <template v-if="!noMaterial">
-            <div v-for="(m, i) in finishForm.materials" :key="i" class="material-row">
-              <el-select v-model="m.material_id" filterable placeholder="选择物资" style="flex: 1" @change="onMaterialChange(m)">
+            <div class="solve-photo-grid">
+              <div v-for="(url, i) in finishForm.solve_photos" :key="url + i" class="solve-photo-item">
+                <img :src="url" alt="处理现场照片" />
+                <span class="solve-photo-del" @click="finishForm.solve_photos.splice(i, 1)">×</span>
+              </div>
+              <div v-if="finishForm.solve_photos.length < 6" class="solve-photo-add" @click="pickSolvePhotos">
+                <span class="plus">＋</span>
+                <span>{{ uploadingSolvePhoto ? '上传中' : '拍照/上传' }}</span>
+              </div>
+            </div>
+            <input
+              ref="solvePhotoInput"
+              type="file"
+              accept="image/*"
+              multiple
+              style="display: none"
+              @change="onSolvePhotos"
+            />
+          </div>
+        </el-form-item>
+
+        <div class="mat-box">
+          <div class="mat-box-head">
+            <span class="mat-box-title">物资使用情况</span>
+            <el-checkbox v-model="noMaterial">本次维修未使用物资</el-checkbox>
+          </div>
+
+          <template v-if="!noMaterial">
+            <div
+              v-for="(m, i) in finishForm.materials"
+              :key="'in-' + i"
+              class="mat-row mat-row-in"
+            >
+              <el-tag size="small" type="primary" effect="light" class="mat-tag">库内</el-tag>
+              <el-select
+                v-model="m.material_id"
+                filterable
+                placeholder="选择库内物资"
+                class="mat-select"
+                @change="onMaterialChange(m)"
+              >
                 <el-option
                   v-for="opt in materialOptions"
                   :key="opt.id"
@@ -357,22 +451,44 @@
                 :precision="materialIsUsage(m.material_id) ? 0 : undefined"
                 :step="1"
                 controls-position="right"
-                style="width: 130px"
+                class="mat-qty"
               />
-              <el-button :icon="Delete" circle @click="finishForm.materials.splice(i, 1)" />
+              <el-button :icon="Delete" circle size="small" class="mat-del" @click="finishForm.materials.splice(i, 1)" />
             </div>
-            <el-button :icon="Plus" size="small" @click="addMaterial">添加物资</el-button>
-            <span class="muted" style="font-size: 12px; margin-left: 8px">提交后自动扣减库存</span>
-            </template>
-            <div v-else class="muted" style="font-size: 12px">
-              本次不登记领用物资，无需扣减库存
+
+            <div
+              v-for="(ex, i) in finishForm.extra_materials"
+              :key="'ex-' + i"
+              class="mat-row mat-row-ex"
+            >
+              <el-tag size="small" type="warning" effect="light" class="mat-tag">库外</el-tag>
+              <el-input v-model="ex.name" placeholder="物资名称（必填）" maxlength="80" class="ex-name" />
+              <el-input v-model="ex.spec" placeholder="规格（选填）" maxlength="80" class="ex-spec" />
+              <el-input-number v-model="ex.qty" :min="0.01" :step="1" controls-position="right" class="mat-qty" />
+              <el-input v-model="ex.unit" placeholder="单位" maxlength="20" class="ex-unit" />
+              <el-button :icon="Delete" circle size="small" class="mat-del" @click="finishForm.extra_materials.splice(i, 1)" />
             </div>
+
+            <div class="mat-actions">
+              <el-button :icon="Plus" size="small" @click="addMaterial">库内物资</el-button>
+              <el-button :icon="Plus" size="small" @click="addExtraMaterial">库外临时物资</el-button>
+              <span class="muted mat-hint">库内物资自动扣减库存，库外物资仅记录</span>
+            </div>
+          </template>
+          <div v-else class="muted" style="font-size: 12px">
+            本次不登记领用物资，无需扣减库存
           </div>
-        </el-form-item>
+        </div>
       </el-form>
+
       <template #footer>
         <el-button @click="finishVisible = false">取消</el-button>
-        <el-button type="primary" :loading="submitting" @click="doFinish">提交</el-button>
+        <el-button
+          type="primary"
+          :loading="submitting"
+          :disabled="uploadingSolvePhoto"
+          @click="doFinish"
+        >提交</el-button>
       </template>
     </el-dialog>
 
@@ -409,6 +525,7 @@ const onlyMine = ref(false)
 const drawerVisible = ref(false)
 const detail = ref(null)
 const engineers = ref([])
+const faultTypes = ref([])
 const materialOptions = ref([])
 function materialIsUsage(id) {
   return materialOptions.value.find((x) => x.id === id)?.measure_mode === 'usage'
@@ -420,7 +537,16 @@ const assigneeId = ref(null)
 
 const finishVisible = ref(false)
 const noMaterial = ref(false)
-const finishForm = reactive({ fault_cause: '', solve_note: '', materials: [] })
+const solvePhotoInput = ref(null)
+const uploadingSolvePhoto = ref(false)
+const finishForm = reactive({
+  final_fault_type: '',
+  fault_cause: '',
+  solve_note: '',
+  solve_photos: [],
+  materials: [],
+  extra_materials: [],
+})
 
 const closeVisible = ref(false)
 const closeReason = ref('')
@@ -440,9 +566,14 @@ onMounted(async () => {
 
 async function loadOptions() {
   try {
-    const [users, mats] = await Promise.all([api.users(), api.materialOptions()])
+    const [users, mats, meta] = await Promise.all([
+      api.users(),
+      api.materialOptions(),
+      api.meta(),
+    ])
     engineers.value = users.items.filter((u) => u.active && u.role !== 'admin')
     materialOptions.value = mats.items
+    faultTypes.value = meta.fault_types || []
   } catch (e) {
     /* ignore */
   }
@@ -528,16 +659,54 @@ async function start() {
 }
 
 function openFinish() {
-  if (!materialOptions.value.length) loadOptions()
+  if (!materialOptions.value.length || !faultTypes.value.length) loadOptions()
+  finishForm.final_fault_type = detail.value.final_fault_type || detail.value.fault_type || ''
   finishForm.fault_cause = detail.value.fault_cause || ''
   finishForm.solve_note = ''
+  finishForm.solve_photos = []
   finishForm.materials = []
+  finishForm.extra_materials = []
   noMaterial.value = false
   finishVisible.value = true
 }
 
+function pickSolvePhotos() {
+  if (uploadingSolvePhoto.value) return
+  solvePhotoInput.value?.click()
+}
+
+async function onSolvePhotos(event) {
+  const files = Array.from(event.target.files || [])
+  event.target.value = ''
+  const remain = 6 - finishForm.solve_photos.length
+  if (remain <= 0 || !files.length) return
+  uploadingSolvePhoto.value = true
+  try {
+    for (const file of files.slice(0, remain)) {
+      if (!file.type.startsWith('image/')) {
+        ElMessage.warning('请选择图片文件')
+        continue
+      }
+      if (file.size > 10 * 1024 * 1024) {
+        ElMessage.warning(`图片「${file.name}」超过 10MB 限制`)
+        continue
+      }
+      const res = await api.uploadTicketMedia(file)
+      finishForm.solve_photos.push(res.url)
+    }
+  } catch (e) {
+    ElMessage.error(e.message || '图片上传失败')
+  } finally {
+    uploadingSolvePhoto.value = false
+  }
+}
+
 function addMaterial() {
   finishForm.materials.push({ material_id: null, qty: 1, stock: null })
+}
+
+function addExtraMaterial() {
+  finishForm.extra_materials.push({ name: '', spec: '', qty: 1, unit: '个' })
 }
 
 function onMaterialChange(m) {
@@ -561,6 +730,22 @@ async function doFinish() {
     : finishForm.materials
         .filter((m) => m.material_id)
         .map((m) => ({ material_id: m.material_id, qty: m.qty }))
+  const extra_materials = noMaterial.value
+    ? []
+    : finishForm.extra_materials
+        .map((ex) => ({
+          name: (ex.name || '').trim(),
+          spec: (ex.spec || '').trim(),
+          unit: (ex.unit || '').trim() || '个',
+          qty: Number(ex.qty || 0),
+        }))
+        .filter((ex) => ex.name)
+  for (const ex of extra_materials) {
+    if (!ex.qty || ex.qty <= 0) {
+      ElMessage.warning(`库外物资「${ex.name}」数量必须大于 0`)
+      return
+    }
+  }
   const totals = new Map()
   for (const m of materials) {
     if (!m.qty || m.qty <= 0) {
@@ -579,9 +764,12 @@ async function doFinish() {
   submitting.value = true
   try {
     await api.finishTicket(detail.value.id, {
+      final_fault_type: (finishForm.final_fault_type || '').trim(),
       fault_cause: finishForm.fault_cause,
       solve_note: finishForm.solve_note,
+      solve_photos: finishForm.solve_photos,
       materials,
+      extra_materials,
     })
     ElMessage.success('处理结果已提交，等待报障人确认')
     finishVisible.value = false
@@ -666,5 +854,184 @@ async function doClose() {
   border-radius: 8px;
   border: 1px solid var(--line);
   background: #000;
+}
+.finish-summary {
+  background: #f6f9ff;
+  border: 1px solid #e1ebfa;
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.finish-summary .sep {
+  color: #cbd5e1;
+}
+.finish-form :deep(.el-form-item) {
+  margin-bottom: 12px;
+}
+.finish-form :deep(.el-form-item__label) {
+  margin-bottom: 4px;
+  line-height: 1.3;
+  font-size: 12.5px;
+}
+.solve-photo-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.solve-photo-item {
+  position: relative;
+  width: 68px;
+  height: 68px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+}
+.solve-photo-item img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.solve-photo-del {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.62);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+.solve-photo-add {
+  width: 68px;
+  height: 68px;
+  border-radius: 8px;
+  border: 1px dashed #c7d2e5;
+  background: #f8fafd;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  color: var(--ink-3);
+  font-size: 11px;
+  cursor: pointer;
+}
+.solve-photo-add:hover {
+  border-color: var(--brand);
+  color: var(--brand);
+}
+.solve-photo-add .plus {
+  font-size: 18px;
+  line-height: 1;
+}
+.mat-box {
+  background: #f8fafd;
+  border: 1px solid #e5ebf5;
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.mat-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.mat-box-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-1);
+}
+.mat-row {
+  display: grid;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.mat-row-in {
+  grid-template-columns: auto 1fr 112px auto;
+}
+.mat-row-ex {
+  grid-template-columns: auto 1.3fr 1fr 104px 66px auto;
+}
+.mat-tag {
+  justify-self: start;
+}
+.mat-select,
+.ex-name,
+.ex-spec,
+.ex-unit,
+.mat-qty {
+  width: 100%;
+  min-width: 0;
+}
+.mat-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+.mat-hint {
+  font-size: 12px;
+}
+@media (max-width: 640px) {
+  .mat-row-in {
+    grid-template-columns: auto 1fr auto;
+    padding: 8px;
+    background: #fff;
+    border: 1px solid #e6ecf5;
+    border-radius: 8px;
+  }
+  .mat-row-in .mat-select {
+    grid-column: 1 / -1;
+    order: 2;
+  }
+  .mat-row-in .mat-qty {
+    order: 3;
+    grid-column: 1 / 3;
+  }
+  .mat-row-in .mat-del {
+    order: 1;
+    grid-column: 3;
+    justify-self: end;
+  }
+  .mat-row-ex {
+    grid-template-columns: auto 1fr 72px auto;
+    padding: 8px;
+    background: #fff;
+    border: 1px solid #f0e3cf;
+    border-radius: 8px;
+  }
+  .mat-row-ex .mat-tag {
+    grid-column: 1;
+  }
+  .mat-row-ex .mat-del {
+    grid-column: 4;
+    justify-self: end;
+  }
+  .mat-row-ex .ex-name {
+    grid-column: 1 / -1;
+  }
+  .mat-row-ex .ex-spec {
+    grid-column: 1 / -1;
+  }
+  .mat-row-ex .mat-qty {
+    grid-column: 1 / 3;
+  }
+  .mat-row-ex .ex-unit {
+    grid-column: 3 / 5;
+  }
 }
 </style>
