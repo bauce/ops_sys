@@ -45,14 +45,32 @@
               <el-button type="primary" @click="addDict('devices')">添加</el-button>
             </div>
             <el-table :data="devices" size="small" max-height="420">
-              <el-table-column prop="name" label="名称" />
-              <el-table-column label="状态" width="80">
+              <el-table-column prop="name" label="名称" width="120" />
+              <el-table-column label="常见故障现象" min-width="180">
+                <template #default="{ row }">
+                  <template v-if="row.common_faults?.length">
+                    <el-tag
+                      v-for="f in row.common_faults.slice(0, 3)"
+                      :key="f"
+                      size="small"
+                      effect="plain"
+                      style="margin: 2px 4px 2px 0"
+                    >{{ f }}</el-tag>
+                    <span v-if="row.common_faults.length > 3" class="muted" style="font-size: 12px">
+                      +{{ row.common_faults.length - 3 }}
+                    </span>
+                  </template>
+                  <span v-else class="muted" style="font-size: 12px">未设置</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="状态" width="70">
                 <template #default="{ row }">
                   <el-switch :model-value="!!row.active" @change="(v) => toggleDict('devices', row, v)" />
                 </template>
               </el-table-column>
-              <el-table-column label="操作" width="70" align="right">
+              <el-table-column label="操作" width="110" align="right">
                 <template #default="{ row }">
+                  <el-button link type="primary" @click="openDeviceEdit(row)">编辑</el-button>
                   <el-button link type="danger" @click="removeDict('devices', row)">删除</el-button>
                 </template>
               </el-table-column>
@@ -239,14 +257,54 @@
           <div class="card-title">角色说明</div>
           <el-descriptions :column="1" border>
             <el-descriptions-item label="系统管理员">全部权限：工单、电话代录、改派、物资、分类与字典、房间二维码、邮件配置、账号管理</el-descriptions-item>
-            <el-descriptions-item label="报障受理员">受理派单、电话代录、改派与大屏、物资与分类、字典维护、运维工程师账号管理</el-descriptions-item>
-            <el-descriptions-item label="运维工程师">查看指派给自己的工单、上门处理、登记领用物资；改派由受理员操作</el-descriptions-item>
-            <el-descriptions-item label="普通用户（报障人）">无需账号，扫房间二维码报障，凭手机号后四位查询与签字确认</el-descriptions-item>
+            <el-descriptions-item label="报障受理员">受理派单、电话代录、改派与大屏、物资与分类、字典维护、运维工程师账号管理（权限可在「角色权限」中自定义调整）</el-descriptions-item>
+            <el-descriptions-item label="运维工程师">查看指派给自己的工单、上门处理、登记领用物资（权限可在「角色权限」中自定义调整）</el-descriptions-item>
+            <el-descriptions-item label="普通用户（报障人）">无需账号，扫房间二维码报障，凭手机号查询所有房间的报障与签字确认</el-descriptions-item>
           </el-descriptions>
         </div>
       </el-tab-pane>
 
       <el-tab-pane v-if="isAdmin" label="角色权限" name="roles">
+        <div class="section-card">
+          <div class="card-title">
+            <span>内置角色</span>
+            <span class="muted" style="font-size: 12px">系统管理员固定拥有全部权限；受理员、工程师可按需自定义</span>
+          </div>
+          <el-table :data="builtinRoles" v-loading="rolesLoading">
+            <el-table-column label="角色名称" width="210">
+              <template #default="{ row }">
+                <span>{{ row.name }}</span>
+                <el-tag size="small" type="info" effect="plain" style="margin-left: 6px">内置</el-tag>
+                <el-tag v-if="row.is_customized" size="small" type="warning" effect="light" style="margin-left: 4px">已自定义</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="权限">
+              <template #default="{ row }">
+                <template v-if="row.permission_names?.length">
+                  <el-tag
+                    v-for="p in row.permission_names"
+                    :key="p"
+                    size="small"
+                    effect="plain"
+                    style="margin: 2px 4px 2px 0"
+                  >{{ p }}</el-tag>
+                </template>
+                <span v-else class="muted" style="font-size: 12px">未分配任何权限</span>
+              </template>
+            </el-table-column>
+            <el-table-column prop="user_count" label="账号数" width="90" align="center" />
+            <el-table-column label="操作" width="170" align="right">
+              <template #default="{ row }">
+                <span v-if="!row.editable" class="muted" style="font-size: 12px">固定全权限</span>
+                <template v-else>
+                  <el-button link type="primary" @click="openBuiltinRole(row)">编辑权限</el-button>
+                  <el-button v-if="row.is_customized" link type="warning" @click="resetBuiltinRole(row)">恢复默认</el-button>
+                </template>
+              </template>
+            </el-table-column>
+          </el-table>
+        </div>
+
         <div class="section-card">
           <div class="card-title">
             <span>自定义角色</span>
@@ -257,7 +315,7 @@
             :closable="false"
             show-icon
             style="margin-bottom: 12px; border-radius: 8px"
-            title="自定义角色可自由勾选权限，并分配给账号；内置角色仍保留。例如「运维组长」= 受理派单 + 物资核审 + 资产管理员。"
+            title="自定义角色可自由勾选权限，并分配给账号；内置的受理员、工程师也可在上方直接调整权限。例如「运维组长」= 受理派单 + 物资核审 + 资产管理员。"
           />
           <el-table :data="customRoles" v-loading="rolesLoading">
             <el-table-column prop="name" label="角色名称" width="150" />
@@ -371,11 +429,40 @@
       </template>
     </el-dialog>
 
-    <!-- 新增/编辑自定义角色 -->
-    <el-dialog v-model="roleVisible" :title="roleForm.id ? '编辑角色' : '新增角色'" width="620px" align-center>
+    <!-- 编辑常用设备与常见故障现象 -->
+    <el-dialog v-model="deviceEditVisible" title="编辑常用设备" width="520px" align-center>
+      <el-form label-position="top">
+        <el-form-item label="设备名称" required>
+          <el-input v-model="deviceForm.name" maxlength="30" />
+        </el-form-item>
+        <el-form-item label="默认故障类型">
+          <el-select v-model="deviceForm.default_fault_type" clearable placeholder="报障时自动选中，可留空" style="width: 100%">
+            <el-option v-for="f in faultTypes" :key="f.id" :label="f.name" :value="f.name" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="常见故障现象（每行一条）">
+          <el-input
+            v-model="deviceForm.common_faults_text"
+            type="textarea"
+            :rows="6"
+            placeholder="例如：&#10;卡纸&#10;无法打印/脱机&#10;打印模糊/有黑线"
+          />
+          <div class="muted" style="font-size: 12px; margin-top: 4px">
+            报障页选中该设备后，会展示这些现象供用户勾选（也可手动填写）
+          </div>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="deviceEditVisible = false">取消</el-button>
+        <el-button type="primary" :loading="submitting" @click="saveDeviceEdit">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 新增/编辑角色 -->
+    <el-dialog v-model="roleVisible" :title="roleDialogTitle" width="620px" align-center>
       <el-form label-position="top">
         <el-form-item label="角色名称" required>
-          <el-input v-model="roleForm.name" placeholder="如 运维组长" maxlength="20" />
+          <el-input v-model="roleForm.name" :disabled="!!roleForm.builtinKey" placeholder="如 运维组长" maxlength="20" />
         </el-form-item>
         <el-form-item label="权限">
           <div v-for="g in permissionGroups" :key="g.group" style="width: 100%; margin-bottom: 10px">
@@ -443,10 +530,17 @@ const resetPassword = ref('')
 const submitting = ref(false)
 const createForm = reactive({ name: '', username: '', roles: ['engineer'], role_ids: [], phone: '', email: '', password: '' })
 const customRoles = ref([])
+const builtinRoles = ref([])
 const permissionGroups = ref([])
 const rolesLoading = ref(false)
 const roleVisible = ref(false)
-const roleForm = reactive({ id: null, name: '', permissions: [] })
+const roleForm = reactive({ id: null, builtinKey: '', name: '', permissions: [] })
+const roleDialogTitle = computed(() => {
+  if (roleForm.builtinKey) return `编辑内置角色权限（${roleForm.name}）`
+  return roleForm.id ? '编辑角色' : '新增角色'
+})
+const deviceEditVisible = ref(false)
+const deviceForm = reactive({ id: null, name: '', default_fault_type: '', common_faults_text: '' })
 
 onMounted(async () => {
   await Promise.all([loadDicts(), loadCategories()])
@@ -486,6 +580,41 @@ async function toggleDict(kind, row, value) {
     row.active = value ? 1 : 0
   } catch (e) {
     ElMessage.error(e.message)
+  }
+}
+
+function openDeviceEdit(row) {
+  deviceForm.id = row.id
+  deviceForm.name = row.name
+  deviceForm.default_fault_type = row.default_fault_type || ''
+  deviceForm.common_faults_text = (row.common_faults || []).join('\n')
+  deviceEditVisible.value = true
+}
+
+async function saveDeviceEdit() {
+  const name = (deviceForm.name || '').trim()
+  if (!name) {
+    ElMessage.warning('请填写设备名称')
+    return
+  }
+  const common_faults = deviceForm.common_faults_text
+    .split(/[\r\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  submitting.value = true
+  try {
+    await api.updateDict('devices', deviceForm.id, {
+      name,
+      default_fault_type: deviceForm.default_fault_type || '',
+      common_faults,
+    })
+    ElMessage.success('已保存')
+    deviceEditVisible.value = false
+    await loadDicts()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    submitting.value = false
   }
 }
 
@@ -665,7 +794,8 @@ async function loadRoles() {
   rolesLoading.value = true
   try {
     const res = await api.customRoles()
-    customRoles.value = res.items
+    builtinRoles.value = res.builtin_roles || []
+    customRoles.value = res.items || []
     permissionGroups.value = res.permissions?.groups || []
   } catch (e) {
     ElMessage.error(e.message)
@@ -676,12 +806,46 @@ async function loadRoles() {
 
 function openRole(row) {
   roleForm.id = row?.id || null
+  roleForm.builtinKey = ''
   roleForm.name = row?.name || ''
   roleForm.permissions = [...(row?.permissions || [])]
   roleVisible.value = true
 }
 
+function openBuiltinRole(row) {
+  roleForm.id = null
+  roleForm.builtinKey = row.key
+  roleForm.name = row.name
+  roleForm.permissions = [...(row.permissions || [])]
+  roleVisible.value = true
+}
+
+async function resetBuiltinRole(row) {
+  try {
+    await ElMessageBox.confirm(`确认将「${row.name}」权限恢复为系统默认？`, '恢复默认权限', { type: 'warning' })
+    await api.updateBuiltinRole(row.key, { reset: true })
+    ElMessage.success('已恢复默认权限')
+    await loadRoles()
+  } catch (e) {
+    if (e !== 'cancel') ElMessage.error(e.message || '操作失败')
+  }
+}
+
 async function saveRole() {
+  if (roleForm.builtinKey) {
+    submitting.value = true
+    try {
+      await api.updateBuiltinRole(roleForm.builtinKey, { permissions: roleForm.permissions })
+      ElMessage.success('已保存，成员刷新页面或重新登录后生效')
+      roleVisible.value = false
+      await loadRoles()
+    } catch (e) {
+      ElMessage.error(e.message)
+    } finally {
+      submitting.value = false
+    }
+    return
+  }
   if (!roleForm.name.trim()) {
     ElMessage.warning('请填写角色名称')
     return

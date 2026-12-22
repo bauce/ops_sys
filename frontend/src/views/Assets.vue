@@ -289,12 +289,14 @@
 
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Download, Plus, Refresh, Search, Upload } from '@element-plus/icons-vue'
 import { api } from '../api'
 import { auth } from '../store'
 import { can } from '../utils'
 
+const route = useRoute()
 const items = ref([])
 const total = ref(0)
 const page = ref(1)
@@ -332,6 +334,7 @@ const isAdmin = computed(() => can(auth.staff, 'asset.password'))
 const canManage = computed(() => can(auth.staff, 'asset.manage'))
 
 onMounted(async () => {
+  if (route.query.keyword) keyword.value = String(route.query.keyword)
   await Promise.all([load(), loadMeta()])
 })
 

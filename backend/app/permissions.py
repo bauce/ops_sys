@@ -40,6 +40,56 @@ BUILTIN_PERMISSIONS = {
 
 PERMISSION_NAMES = {key: name for _, items in PERMISSION_CATALOG for key, name in items}
 
+EDITABLE_BUILTIN_ROLES = ("dispatcher", "engineer")
+BUILTIN_PERM_KEY_PREFIX = "builtin_role_perms:"
+
+
+def get_builtin_permissions(conn, role: str) -> set:
+    if role == "admin":
+        return set(ALL_PERMISSIONS)
+    if role in EDITABLE_BUILTIN_ROLES and conn is not None:
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = ?",
+            (f"{BUILTIN_PERM_KEY_PREFIX}{role}",),
+        ).fetchone()
+        if row is not None:
+            return set(split_perms(row["value"]))
+    return set(BUILTIN_PERMISSIONS.get(role, set()))
+
+
+def has_custom_builtin_permissions(conn, role: str) -> bool:
+    if role not in EDITABLE_BUILTIN_ROLES or conn is None:
+        return False
+    return (
+        conn.execute(
+            "SELECT 1 FROM settings WHERE key = ?",
+            (f"{BUILTIN_PERM_KEY_PREFIX}{role}",),
+        ).fetchone()
+        is not None
+    )
+
+
+def save_builtin_permissions(conn, role: str, permissions) -> list:
+    if role not in EDITABLE_BUILTIN_ROLES:
+        raise ValueError("仅支持自定义报障受理员和运维工程师的权限")
+    perms = sorted({p for p in (permissions or []) if p in ALL_PERMISSIONS})
+    conn.execute(
+        "INSERT INTO settings(key, value) VALUES(?, ?)"
+        " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (f"{BUILTIN_PERM_KEY_PREFIX}{role}", ",".join(perms)),
+    )
+    return perms
+
+
+def reset_builtin_permissions(conn, role: str) -> list:
+    if role not in EDITABLE_BUILTIN_ROLES:
+        raise ValueError("仅支持重置报障受理员和运维工程师的权限")
+    conn.execute(
+        "DELETE FROM settings WHERE key = ?",
+        (f"{BUILTIN_PERM_KEY_PREFIX}{role}",),
+    )
+    return sorted(BUILTIN_PERMISSIONS.get(role, set()))
+
 
 def parse_ids(value) -> list:
     out = []
@@ -76,7 +126,7 @@ def custom_roles_for(conn, ids):
 def resolve_permissions(conn, builtin_roles, custom_role_ids, on_duty=False):
     perms = set()
     for role in builtin_roles or []:
-        perms |= BUILTIN_PERMISSIONS.get(role, set())
+        perms |= get_builtin_permissions(conn, role)
     custom = custom_roles_for(conn, parse_ids(custom_role_ids))
     for role in custom:
         perms |= set(role["permissions"])

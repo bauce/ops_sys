@@ -12,22 +12,23 @@
       <div class="pub-card">
         <h3>查询我提交过的报障</h3>
         <p class="pub-hint">
-          扫码进入后，输入报障时填写的手机号后四位，就能查看该号码提交过的报障单
+          输入报障时填写的手机号，可查询该号码在所有房间提交的报障单
         </p>
         <div class="gap-8">
           <el-input
-            v-model="tail"
+            v-model="phone"
             size="large"
-            maxlength="4"
-            placeholder="手机号后四位"
-            inputmode="numeric"
+            type="tel"
+            maxlength="20"
+            placeholder="请输入报障时填写的手机号"
+            inputmode="tel"
             clearable
             @keyup.enter="doLookup"
           />
           <el-button type="primary" size="large" :loading="loading" @click="doLookup">查询</el-button>
         </div>
-        <div v-if="activeTail" class="tail-note">
-          正在查看尾号 <b>{{ activeTail }}</b> 的报障单
+        <div v-if="activePhone" class="tail-note">
+          正在查看手机号 <b>{{ activePhone }}</b> 在所有房间的报障单
           <el-button link type="primary" size="small" @click="reset">清除</el-button>
         </div>
       </div>
@@ -45,7 +46,7 @@
 
       <el-empty
         v-else-if="!items.length"
-        :description="activeTail ? `尾号 ${activeTail} 暂无报障记录` : '还没有报障记录'"
+        :description="activePhone ? `手机号 ${activePhone} 暂无报障记录` : '还没有报障记录'"
       >
         <el-button type="primary" @click="$router.push('/')">去扫码报障</el-button>
       </el-empty>
@@ -151,7 +152,7 @@ import { fmtTime, statusMeta } from '../utils'
 import TicketDetail from '../components/TicketDetail.vue'
 import SignPad from '../components/SignPad.vue'
 
-const TAIL_KEY = 'ops_phone_tail'
+const PHONE_KEY = 'ops_lookup_phone'
 
 const items = ref([])
 const loading = ref(false)
@@ -159,19 +160,24 @@ const submitting = ref(false)
 const detailVisible = ref(false)
 const confirmVisible = ref(false)
 const current = ref(null)
-const tail = ref('')
-const activeTail = ref('')
+const phone = ref('')
+const activePhone = ref('')
 const confirmForm = reactive({ rating: 5, comment: '' })
 const signRef = ref(null)
 const confirmKey = ref(0)
 const signed = ref(false)
 
-const isLookup = computed(() => !!activeTail.value)
+const isLookup = computed(() => !!activePhone.value)
+
+function normalizePhone(value) {
+  return String(value || '').replace(/[\s\-()+]+/g, '')
+}
 
 onMounted(() => {
-  const saved = (localStorage.getItem(TAIL_KEY) || '').trim()
-  if (/^\d{4}$/.test(saved)) {
-    tail.value = saved
+  const saved = (localStorage.getItem(PHONE_KEY) || '').trim()
+  const norm = normalizePhone(saved)
+  if (/^\d{7,20}$/.test(norm)) {
+    phone.value = saved
     doLookup()
   } else {
     loadMine()
@@ -191,17 +197,18 @@ async function loadMine() {
 }
 
 async function doLookup() {
-  const value = (tail.value || '').trim()
-  if (!/^\d{4}$/.test(value)) {
-    ElMessage.warning('请输入手机号后四位')
+  const value = (phone.value || '').trim()
+  const norm = normalizePhone(value)
+  if (!/^\d{7,20}$/.test(norm)) {
+    ElMessage.warning('请输入完整的报障手机号')
     return
   }
   loading.value = true
   try {
     const res = await api.lookup(value)
     items.value = res.items
-    activeTail.value = value
-    localStorage.setItem(TAIL_KEY, value)
+    activePhone.value = value
+    localStorage.setItem(PHONE_KEY, value)
   } catch (e) {
     ElMessage.error(e.message)
   } finally {
@@ -215,9 +222,9 @@ function refresh() {
 }
 
 function reset() {
-  localStorage.removeItem(TAIL_KEY)
-  activeTail.value = ''
-  tail.value = ''
+  localStorage.removeItem(PHONE_KEY)
+  activePhone.value = ''
+  phone.value = ''
   loadMine()
 }
 
@@ -250,7 +257,7 @@ async function doConfirm() {
     await api.confirmTicket(
       current.value.code,
       { rating: confirmForm.rating, comment: confirmForm.comment, signature },
-      activeTail.value || ''
+      activePhone.value || ''
     )
     ElMessage.success('已确认，感谢您的评价')
     confirmVisible.value = false
@@ -270,7 +277,7 @@ async function cancelTicket(item) {
     return
   }
   try {
-    await api.cancelTicket(item.code)
+    await api.cancelTicket(item.code, activePhone.value || '')
     ElMessage.success('已撤销')
     detailVisible.value = false
     await refresh()

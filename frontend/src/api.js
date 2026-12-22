@@ -46,11 +46,11 @@ export const api = {
   meta: () => req('/api/public/meta'),
   createTicket: (data) => req('/api/public/tickets', { method: 'POST', body: data }),
   myTickets: () => req('/api/public/my-tickets'),
-  publicTicket: (code, tail) => req(`/api/public/ticket/${encodeURIComponent(code)}`, { params: { tail } }),
-  lookup: (tail, roomId) => req('/api/public/lookup', { params: { tail, room_id: roomId } }),
-  confirmTicket: (code, data, tail) =>
-    req(`/api/public/ticket/${encodeURIComponent(code)}/confirm`, { method: 'POST', body: data, params: { tail } }),
-  cancelTicket: (code) => req(`/api/public/ticket/${encodeURIComponent(code)}/cancel`, { method: 'POST' }),
+  publicTicket: (code, phone) => req(`/api/public/ticket/${encodeURIComponent(code)}`, { params: { phone } }),
+  lookup: (phone) => req('/api/public/lookup', { params: { phone } }),
+  confirmTicket: (code, data, phone) =>
+    req(`/api/public/ticket/${encodeURIComponent(code)}/confirm`, { method: 'POST', body: data, params: { phone } }),
+  cancelTicket: (code, phone) => req(`/api/public/ticket/${encodeURIComponent(code)}/cancel`, { method: 'POST', params: { phone } }),
 
   // ---------- 运维人员 ----------
   login: (username, password) => req('/api/staff/login', { method: 'POST', body: { username, password } }),
@@ -63,6 +63,7 @@ export const api = {
   createCustomRole: (data) => req('/api/staff/custom-roles', { method: 'POST', body: data }),
   updateCustomRole: (id, data) => req(`/api/staff/custom-roles/${id}`, { method: 'PUT', body: data }),
   deleteCustomRole: (id) => req(`/api/staff/custom-roles/${id}`, { method: 'DELETE' }),
+  updateBuiltinRole: (roleKey, data) => req(`/api/staff/builtin-roles/${encodeURIComponent(roleKey)}`, { method: 'PUT', body: data }),
   updateUser: (id, data) => req(`/api/staff/users/${id}`, { method: 'PUT', body: data }),
   settings: () => req('/api/staff/settings'),
   saveSettings: (data) => req('/api/staff/settings', { method: 'PUT', body: data }),
@@ -86,6 +87,29 @@ export const api = {
   addDutyAdjust: (data) => req('/api/staff/duty/adjustments', { method: 'POST', body: data }),
   deleteDutyAdjust: (id) => req(`/api/staff/duty/adjustments/${id}`, { method: 'DELETE' }),
   manualTicket: (data) => req('/api/staff/tickets/manual', { method: 'POST', body: data }),
+  selfTicket: (data) => req('/api/staff/tickets/self', { method: 'POST', body: data }),
+  async uploadTicketMedia(file) {
+    const res = await fetch('/api/staff/tickets/upload', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+        'X-File-Name': encodeURIComponent(file.name || 'file'),
+      },
+      body: file,
+    })
+    if (!res.ok) {
+      let msg = `上传失败（${res.status}）`
+      try {
+        const data = await res.json()
+        if (typeof data.detail === 'string') msg = data.detail
+      } catch (e) {
+        /* ignore */
+      }
+      throw new ApiError(msg, res.status)
+    }
+    return res.json()
+  },
 
   // ---------- 字典 / 分类 ----------
   dicts: (kind) => req(`/api/staff/dicts/${kind}`),

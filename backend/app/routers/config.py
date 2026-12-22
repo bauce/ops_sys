@@ -1,14 +1,44 @@
 """后台可配置字典：故障类型、常用设备。"""
+import json
+import re
 import sqlite3
 
 from fastapi import APIRouter, Depends, HTTPException
 
 from ..db import get_db
-from ..security import current_staff, require_roles
+from ..security import current_staff, require_permissions
 
 router = APIRouter(prefix="/api/staff/dicts", tags=["dicts"])
 
 TABLES = {"fault_types": "故障类型", "devices": "常用设备"}
+
+
+def _parse_common_faults(value) -> list:
+    if value is None:
+        return []
+    raw_items = []
+    if isinstance(value, list):
+        raw_items = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                raw_items = parsed
+            else:
+                raw_items = re.split(r"[\r\n,，]+", text)
+        except (TypeError, ValueError):
+            raw_items = re.split(r"[\r\n,，]+", text)
+    out = []
+    seen = set()
+    for item in raw_items:
+        s = str(item or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
 
 
 def _table(kind: str) -> str:
@@ -27,7 +57,14 @@ def list_items(
     rows = conn.execute(
         f"SELECT * FROM {table} ORDER BY active DESC, sort, id"
     ).fetchall()
-    return {"items": [dict(r) for r in rows]}
+    items = []
+    for r in rows:
+        item = dict(r)
+        if table == "devices":
+            item["common_faults"] = _parse_common_faults(item.get("common_faults"))
+            item["default_fault_type"] = item.get("default_fault_type") or ""
+        items.append(item)
+    return {"items": items}
 
 
 @router.post("/{kind}")
@@ -35,7 +72,7 @@ def create_item(
     kind: str,
     payload: dict,
     conn: sqlite3.Connection = Depends(get_db),
-    staff: dict = Depends(require_roles("admin", "dispatcher")),
+    staff: dict = Depends(require_permissions("user.manage")),
 ):
     table = _table(kind)
     name = (payload.get("name") or "").strip()
@@ -44,9 +81,17 @@ def create_item(
     if conn.execute(f"SELECT 1 FROM {table} WHERE name = ?", (name,)).fetchone():
         raise HTTPException(status_code=400, detail="名称已存在")
     sort = conn.execute(f"SELECT COALESCE(MAX(sort),0)+1 FROM {table}").fetchone()[0]
-    conn.execute(
-        f"INSERT INTO {table}(name,sort,active) VALUES(?,?,1)", (name, sort)
-    )
+    if table == "devices":
+        faults = _parse_common_faults(payload.get("common_faults"))
+        default_type = (payload.get("default_fault_type") or "").strip()
+        conn.execute(
+            "INSERT INTO devices(name,sort,active,common_faults,default_fault_type) VALUES(?,?,1,?,?)",
+            (name, sort, json.dumps(faults, ensure_ascii=False), default_type),
+        )
+    else:
+        conn.execute(
+            f"INSERT INTO {table}(name,sort,active) VALUES(?,?,1)", (name, sort)
+        )
     conn.commit()
     return {"ok": True}
 
@@ -57,7 +102,7 @@ def update_item(
     item_id: int,
     payload: dict,
     conn: sqlite3.Connection = Depends(get_db),
-    staff: dict = Depends(require_roles("admin", "dispatcher")),
+    staff: dict = Depends(require_permissions("user.manage")),
 ):
     table = _table(kind)
     row = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (item_id,)).fetchone()
@@ -70,10 +115,26 @@ def update_item(
         raise HTTPException(status_code=400, detail="名称已存在")
     active = payload.get("active", row["active"])
     sort = payload.get("sort", row["sort"])
-    conn.execute(
-        f"UPDATE {table} SET name = ?, active = ?, sort = ? WHERE id = ?",
-        (name, active, sort, item_id),
-    )
+    if table == "devices":
+        faults = (
+            _parse_common_faults(payload.get("common_faults"))
+            if "common_faults" in payload
+            else _parse_common_faults(row["common_faults"])
+        )
+        default_type = (
+            (payload.get("default_fault_type") or "").strip()
+            if "default_fault_type" in payload
+            else (row["default_fault_type"] or "")
+        )
+        conn.execute(
+            "UPDATE devices SET name = ?, active = ?, sort = ?, common_faults = ?, default_fault_type = ? WHERE id = ?",
+            (name, active, sort, json.dumps(faults, ensure_ascii=False), default_type, item_id),
+        )
+    else:
+        conn.execute(
+            f"UPDATE {table} SET name = ?, active = ?, sort = ? WHERE id = ?",
+            (name, active, sort, item_id),
+        )
     conn.commit()
     return {"ok": True}
 
@@ -83,7 +144,7 @@ def delete_item(
     kind: str,
     item_id: int,
     conn: sqlite3.Connection = Depends(get_db),
-    staff: dict = Depends(require_roles("admin", "dispatcher")),
+    staff: dict = Depends(require_permissions("user.manage")),
 ):
     table = _table(kind)
     conn.execute(f"DELETE FROM {table} WHERE id = ?", (item_id,))

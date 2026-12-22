@@ -62,6 +62,21 @@
       </div>
     </template>
 
+    <template v-if="ticket.videos && ticket.videos.length">
+      <div style="font-size: 12px; color: var(--ink-3); margin: 12px 0 6px">现场视频</div>
+      <div class="video-list">
+        <video
+          v-for="(v, i) in ticket.videos"
+          :key="i"
+          :src="v"
+          controls
+          preload="metadata"
+          playsinline
+          class="ticket-video"
+        ></video>
+      </div>
+    </template>
+
     <template v-if="ticket.fault_cause">
       <div style="font-size: 12px; color: var(--ink-3); margin: 12px 0 6px">故障原因</div>
       <div class="note-box">{{ ticket.fault_cause }}</div>
@@ -158,5 +173,17 @@ defineEmits(['confirm', 'cancel'])
   border-radius: 8px;
   border: 1px solid var(--line);
   cursor: zoom-in;
+}
+.video-list {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ticket-video {
+  width: min(260px, 100%);
+  max-height: 180px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #000;
 }
 </style>

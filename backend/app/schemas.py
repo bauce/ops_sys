@@ -140,6 +140,21 @@ class ManualTicketIn(BaseModel):
     assignee_id: Optional[int] = None
 
 
+class SelfTicketIn(BaseModel):
+    room_id: Optional[int] = None
+    location_text: str = ""
+    asset_id: Optional[int] = None
+    device: str = ""
+    fault_type: str = "其他"
+    description: str = ""
+    contact_name: str = ""
+    contact_phone: str = ""
+    expect_time: str = ""
+    photos: List[str] = []
+    videos: List[str] = []
+    assignee_id: Optional[int] = None
+
+
 class TransferIn(BaseModel):
     to_staff_id: int
     note: str = ""

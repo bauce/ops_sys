@@ -1,5 +1,6 @@
 """数据库连接与初始化（SQLite）。"""
 import hashlib
+import json
 import os
 import sqlite3
 from datetime import datetime
@@ -43,6 +44,65 @@ DEFAULT_DEVICES = [
     "服务器",
     "UPS 电源",
 ]
+
+DEFAULT_DEVICE_FAULTS = {
+    "台式电脑": (
+        "电脑/终端故障",
+        ["开机无反应/无法开机", "开机黑屏/蓝屏", "系统卡顿/死机", "无法连接网络", "软件报错/无法打开", "键盘/鼠标无反应"],
+    ),
+    "笔记本电脑": (
+        "电脑/终端故障",
+        ["无法开机/充不进电", "屏幕黑屏/花屏", "Wi-Fi 无法连接", "系统卡顿/蓝屏", "外接显示器/投影无信号", "键盘/触控板失灵"],
+    ),
+    "打印机": (
+        "打印机/复印机故障",
+        ["卡纸", "无法打印/脱机", "打印模糊/有黑线", "缺粉/缺墨提示", "驱动异常/连不上电脑"],
+    ),
+    "复印机": (
+        "打印机/复印机故障",
+        ["卡纸", "无法复印/扫描", "复印字迹模糊/有黑道", "提示缺粉/故障代码", "无法连接网络打印"],
+    ),
+    "投影仪": (
+        "投影/会议设备故障",
+        ["无信号/投屏失败", "画面模糊/偏色", "无法开机/自动关机", "灯泡告警/亮度过低", "遥控器失灵"],
+    ),
+    "显示器": (
+        "电脑/终端故障",
+        ["无信号/黑屏", "花屏/闪屏", "电源灯不亮", "画面偏色/有亮线"],
+    ),
+    "网络交换机": (
+        "网络无法访问",
+        ["端口指示灯不亮", "所连区域断网", "设备掉电/告警红灯", "网速异常缓慢"],
+    ),
+    "无线 AP": (
+        "网络无法访问",
+        ["搜不到 Wi-Fi 信号", "连上 Wi-Fi 无法上网", "信号频繁掉线", "指示灯异常/离线"],
+    ),
+    "路由器": (
+        "网络无法访问",
+        ["外网中断/无法上网", "Wi-Fi 掉线/连不上", "设备死机/发热严重", "网口故障"],
+    ),
+    "电话机": (
+        "电话故障",
+        ["无拨号音/听不到声音", "外线打不进来/打不出去", "通话杂音/断断续续", "按键/屏幕失灵"],
+    ),
+    "门禁设备": (
+        "门禁/监控故障",
+        ["刷卡/人脸识别无反应", "门锁无法打开/无法锁闭", "出门按钮失灵", "设备断电/离线"],
+    ),
+    "监控摄像头": (
+        "门禁/监控故障",
+        ["画面黑屏/离线", "画面模糊/角度偏移", "录像无法回放", "夜视/红外异常"],
+    ),
+    "服务器": (
+        "服务器/系统故障",
+        ["业务系统无法访问/报错", "服务器死机/重启", "硬盘告警/指示灯红灯", "远程管理口无法登录"],
+    ),
+    "UPS 电源": (
+        "其他",
+        ["电池告警/蜂鸣异响", "市电切换异常/无法供电", "面板故障报错", "设备无法开机"],
+    ),
+}
 
 DEFAULT_CATEGORIES = [
     # (名称, 编号前缀, 排序)
@@ -107,6 +167,8 @@ CREATE TABLE IF NOT EXISTS tickets (
     expect_time TEXT DEFAULT '',
     source TEXT DEFAULT 'qr',
     photos TEXT DEFAULT '[]',
+    videos TEXT DEFAULT '[]',
+    asset_id INTEGER REFERENCES assets(id),
     reporter_id INTEGER REFERENCES reporters(id),
     status TEXT NOT NULL DEFAULT 'pending',
     dispatcher_id INTEGER REFERENCES staff(id),
@@ -128,6 +190,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_reporter ON tickets(reporter_id);
 CREATE INDEX IF NOT EXISTS idx_tickets_room ON tickets(room_id);
 CREATE INDEX IF NOT EXISTS idx_tickets_assignee ON tickets(assignee_id);
 CREATE INDEX IF NOT EXISTS idx_tickets_phone ON tickets(contact_phone);
+CREATE INDEX IF NOT EXISTS idx_tickets_asset ON tickets(asset_id);
 
 CREATE TABLE IF NOT EXISTS ticket_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -202,7 +265,9 @@ CREATE TABLE IF NOT EXISTS devices (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
     sort INTEGER NOT NULL DEFAULT 0,
-    active INTEGER NOT NULL DEFAULT 1
+    active INTEGER NOT NULL DEFAULT 1,
+    common_faults TEXT DEFAULT '[]',
+    default_fault_type TEXT DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS transfers (
@@ -333,6 +398,33 @@ def _seed_dict(conn: sqlite3.Connection, table: str, names) -> None:
         )
 
 
+def _seed_device_faults(conn: sqlite3.Connection) -> None:
+    """为默认常用设备补充常见故障现象与默认故障类型，不覆盖已有自定义内容。"""
+    for name, (default_type, faults) in DEFAULT_DEVICE_FAULTS.items():
+        row = conn.execute(
+            "SELECT id, common_faults, default_fault_type FROM devices WHERE name = ?",
+            (name,),
+        ).fetchone()
+        if not row:
+            continue
+        cur_faults = (row["common_faults"] or "").strip()
+        cur_type = (row["default_fault_type"] or "").strip()
+        if cur_faults in ("", "[]"):
+            conn.execute(
+                "UPDATE devices SET common_faults = ?, default_fault_type = ? WHERE id = ?",
+                (
+                    json.dumps(faults, ensure_ascii=False),
+                    cur_type or default_type,
+                    row["id"],
+                ),
+            )
+        elif not cur_type:
+            conn.execute(
+                "UPDATE devices SET default_fault_type = ? WHERE id = ?",
+                (default_type, row["id"]),
+            )
+
+
 def _seed_categories(conn: sqlite3.Connection) -> None:
     if conn.execute("SELECT COUNT(*) FROM material_categories").fetchone()[0] > 0:
         return
@@ -374,8 +466,13 @@ def migrate(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "staff", "custom_role_ids", "TEXT DEFAULT ''")
     _ensure_column(conn, "tickets", "source", "TEXT DEFAULT 'qr'")
     _ensure_column(conn, "tickets", "photos", "TEXT DEFAULT '[]'")
+    _ensure_column(conn, "tickets", "videos", "TEXT DEFAULT '[]'")
+    _ensure_column(conn, "tickets", "asset_id", "INTEGER")
+    _ensure_column(conn, "devices", "common_faults", "TEXT DEFAULT '[]'")
+    _ensure_column(conn, "devices", "default_fault_type", "TEXT DEFAULT ''")
     _ensure_column(conn, "rooms", "importance", "TEXT DEFAULT '普通'")
     _ensure_column(conn, "materials", "measure_mode", "TEXT DEFAULT 'quantity'")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tickets_asset ON tickets(asset_id)")
     _ensure_usage_material(conn)
     if conn.execute("SELECT COUNT(*) FROM custom_roles").fetchone()[0] == 0:
         conn.execute(
@@ -412,6 +509,7 @@ def migrate(conn: sqlite3.Connection) -> None:
     _seed_categories(conn)
     _seed_dict(conn, "fault_types", DEFAULT_FAULT_TYPES)
     _seed_dict(conn, "devices", DEFAULT_DEVICES)
+    _seed_device_faults(conn)
 
     flag = conn.execute(
         "SELECT value FROM settings WHERE key = 'material_codes_v2'"

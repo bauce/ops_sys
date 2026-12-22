@@ -1,14 +1,26 @@
 """运维端工单接口：受理、派单、处理、完成、统计。"""
+import json
 import sqlite3
 from typing import Optional
+from urllib.parse import unquote
 from datetime import datetime, timedelta
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 
 from .. import mailer
 from ..db import get_db, now
+from ..media import (
+    MAX_IMAGE_BYTES,
+    MAX_SELF_PHOTOS,
+    MAX_VIDEOS,
+    MAX_VIDEO_BYTES,
+    detect_media_type,
+    save_data_url,
+    save_media_bytes,
+    validate_media_url,
+)
 from .duty import today_duty
-from ..schemas import AcceptIn, FinishIn, ManualTicketIn
+from ..schemas import AcceptIn, FinishIn, ManualTicketIn, SelfTicketIn
 from ..security import current_staff, has_perm, has_role, parse_roles, require_permissions
 from ..tickets_common import (
     STATUS_TEXT,
@@ -78,8 +90,11 @@ def list_tickets(
         """SELECT t.id, t.code, t.status, t.location, t.device, t.fault_type,
                   t.contact_name, t.contact_phone, t.expect_time, t.created_at,
                   t.accepted_at, t.finished_at, t.rating, t.assignee_id, t.room_id,
+                  t.source, t.asset_id, ast.code AS asset_code, ast.name AS asset_name,
                   a.name AS assignee_name
-           FROM tickets t LEFT JOIN staff a ON a.id = t.assignee_id
+           FROM tickets t
+           LEFT JOIN staff a ON a.id = t.assignee_id
+           LEFT JOIN assets ast ON ast.id = t.asset_id
            WHERE """
         + " AND ".join(where)
         + " ORDER BY CASE t.status WHEN 'pending' THEN 0 WHEN 'accepted' THEN 1"
@@ -213,6 +228,157 @@ def create_manual(
         add_log(conn, ticket_id, staff_actor(staff), "受理并指派处理人", assignee["name"])
     conn.commit()
     if assignee:
+        background.add_task(mailer.send_assigned, ticket_id)
+    return {
+        "ok": True,
+        "id": ticket_id,
+        "code": code,
+        "status": status,
+        "status_text": STATUS_TEXT.get(status),
+        "assignee_name": assignee["name"] if assignee else None,
+    }
+
+
+@router.post("/upload")
+async def upload_media(
+    request: Request,
+    staff: dict = Depends(current_staff),
+):
+    """流式上传报障图片或视频（不依赖 python-multipart）。"""
+    content_type = request.headers.get("content-type", "")
+    filename = unquote(request.headers.get("x-file-name", "") or "")
+    try:
+        kind, _ = detect_media_type(content_type, filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    limit = MAX_IMAGE_BYTES if kind == "image" else MAX_VIDEO_BYTES
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf.extend(chunk)
+        if len(buf) > limit:
+            label = "图片" if kind == "image" else "视频"
+            mb = limit // (1024 * 1024)
+            raise HTTPException(status_code=413, detail=f"单个{label}不能超过 {mb}MB")
+    if not buf:
+        raise HTTPException(status_code=400, detail="文件内容为空")
+    try:
+        saved = save_media_bytes(bytes(buf), content_type, filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {**saved, "name": filename}
+
+
+@router.post("/self")
+def create_self(
+    payload: SelfTicketIn,
+    background: BackgroundTasks,
+    conn: sqlite3.Connection = Depends(get_db),
+    staff: dict = Depends(current_staff),
+):
+    """运维人员自主报障录入，支持图片/视频与关联设备台账。"""
+    asset = None
+    if payload.asset_id:
+        asset = conn.execute(
+            "SELECT * FROM assets WHERE id = ? AND active = 1", (payload.asset_id,)
+        ).fetchone()
+        if not asset:
+            raise HTTPException(status_code=400, detail="关联的设备台账不存在")
+
+    room_id = None
+    location = (payload.location_text or "").strip()
+    if payload.room_id:
+        room = conn.execute(
+            "SELECT * FROM rooms WHERE id = ? AND active = 1", (payload.room_id,)
+        ).fetchone()
+        if not room:
+            raise HTTPException(status_code=400, detail="报障地点不存在")
+        room_id = room["id"]
+        location = f"{room['building']}{room['floor']}层 {room['room_no']}室"
+        if room["name"]:
+            location += f"（{room['name']}）"
+    elif not location and asset:
+        room_id = asset["room_id"]
+        location = (asset["location"] or "").strip()
+    if not location:
+        raise HTTPException(status_code=400, detail="请选择或填写报障地点")
+
+    device = (payload.device or "").strip() or (asset["name"] if asset else "")
+    if not device:
+        raise HTTPException(status_code=400, detail="请填写故障设备")
+    fault_type = (payload.fault_type or "").strip() or "其他"
+
+    photo_urls = []
+    for item in (payload.photos or [])[:MAX_SELF_PHOTOS]:
+        s = (item or "").strip()
+        if not s:
+            continue
+        try:
+            if s.startswith("data:image/"):
+                photo_urls.append(save_data_url(s))
+            else:
+                photo_urls.append(validate_media_url(s, "image"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    video_urls = []
+    for item in (payload.videos or [])[:MAX_VIDEOS]:
+        s = (item or "").strip()
+        if not s:
+            continue
+        try:
+            video_urls.append(validate_media_url(s, "video"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    contact_name = (payload.contact_name or "").strip() or staff["name"]
+    contact_phone = (payload.contact_phone or "").strip() or (staff.get("phone") or "")
+    expect_time = (payload.expect_time or "").strip()[:60] or "立即上门"
+
+    assignee = None
+    if payload.assignee_id:
+        if payload.assignee_id != staff["id"] and not has_perm(staff, "ticket.dispatch"):
+            raise HTTPException(status_code=403, detail="仅受理员或管理员可指派给其他人员")
+        assignee = conn.execute(
+            "SELECT id, name, role FROM staff WHERE id = ? AND active = 1",
+            (payload.assignee_id,),
+        ).fetchone()
+        if not assignee:
+            raise HTTPException(status_code=400, detail="处理人不存在")
+
+    code = gen_code(conn)
+    ts = now()
+    status = "accepted" if assignee else "pending"
+    dispatcher_id = staff["id"] if assignee else None
+    cur = conn.execute(
+        """INSERT INTO tickets(code, room_id, location, device, fault_type, description,
+               contact_name, contact_phone, expect_time, source, photos, videos, asset_id,
+               status, dispatcher_id, assignee_id, accepted_at, created_at, updated_at)
+           VALUES(?,?,?,?,?,?,?,?,?,'self',?,?,?,?,?,?,?,?,?)""",
+        (
+            code, room_id, location, device, fault_type,
+            (payload.description or "").strip(), contact_name, contact_phone, expect_time,
+            json.dumps(photo_urls, ensure_ascii=False),
+            json.dumps(video_urls, ensure_ascii=False),
+            asset["id"] if asset else None,
+            status, dispatcher_id, assignee["id"] if assignee else None,
+            ts if assignee else None, ts, ts,
+        ),
+    )
+    ticket_id = cur.lastrowid
+    note_parts = []
+    if asset:
+        note_parts.append(f"关联台账：{asset['code']} {asset['name']}")
+    if (payload.description or "").strip():
+        note_parts.append(payload.description.strip())
+    add_log(conn, ticket_id, staff_actor(staff), "自主报障录入", "；".join(note_parts))
+    if assignee:
+        if assignee["id"] == staff["id"]:
+            add_log(conn, ticket_id, staff_actor(staff), "自主接单处理")
+        else:
+            add_log(conn, ticket_id, staff_actor(staff), "受理并指派处理人", assignee["name"])
+    conn.commit()
+    if assignee and assignee["id"] != staff["id"]:
         background.add_task(mailer.send_assigned, ticket_id)
     return {
         "ok": True,

@@ -76,18 +76,60 @@
                 v-model="form.device"
                 size="large"
                 maxlength="60"
-                placeholder="如：前台电脑、打印机、投影仪"
+                placeholder="可点击下方常用设备，或直接输入设备名称"
                 clearable
               />
               <div v-if="quickDevices.length" class="quick-chips" style="margin-top: 10px">
-                <span class="chip" v-for="d in quickDevices" :key="d" @click="form.device = d">{{ d }}</span>
+                <span
+                  v-for="d in quickDevices"
+                  :key="d.name"
+                  class="chip"
+                  :class="{ active: form.device.trim() === d.name }"
+                  @click="pickDevice(d)"
+                >{{ d.name }}</span>
               </div>
+            </el-form-item>
+
+            <el-form-item v-if="matchedDevice && matchedDevice.common_faults.length" label="常见故障现象（可多选，也可下方手填）">
+              <div style="width: 100%">
+                <div class="quick-chips" style="margin-bottom: 10px">
+                  <span
+                    v-for="f in matchedDevice.common_faults"
+                    :key="f"
+                    class="chip"
+                    :class="{ active: selectedFaults.includes(f) }"
+                    @click="toggleFault(f)"
+                  >{{ f }}</span>
+                </div>
+                <el-input
+                  v-model="form.description"
+                  type="textarea"
+                  :rows="2"
+                  maxlength="500"
+                  show-word-limit
+                  :placeholder="selectedFaults.length ? '补充说明或其他现象（选填）' : '未找到对应现象时，请手动描述故障现象'"
+                />
+              </div>
+            </el-form-item>
+
+            <el-form-item v-else label="故障现象" required>
+              <el-input
+                v-model="form.description"
+                type="textarea"
+                :rows="3"
+                maxlength="500"
+                show-word-limit
+                placeholder="请手动描述故障现象，如：开机黑屏、网络连不上"
+              />
             </el-form-item>
 
             <el-form-item label="故障类型" prop="fault_type">
               <el-select v-model="form.fault_type" size="large" placeholder="请选择故障类型" style="width: 100%">
                 <el-option v-for="t in faultTypes" :key="t" :label="t" :value="t" />
               </el-select>
+              <div v-if="matchedDevice && matchedDevice.default_fault_type" class="field-tip">
+                已按所选设备自动匹配，可调整
+              </div>
             </el-form-item>
 
             <el-form-item label="期待上门时间">
@@ -111,17 +153,6 @@
                   {{ form.expect_mode === 'asap' ? '受理后尽快安排上门' : '默认今天，可直接调整时间，也可更改日期' }}
                 </div>
               </div>
-            </el-form-item>
-
-            <el-form-item label="故障描述">
-              <el-input
-                v-model="form.description"
-                type="textarea"
-                :rows="3"
-                maxlength="500"
-                show-word-limit
-                placeholder="简单描述故障现象，如：电脑开机黑屏、网络连不上"
-              />
             </el-form-item>
 
             <el-form-item label="现场照片（选填，最多 3 张）">
@@ -176,7 +207,7 @@
       </template>
 
       <div class="pub-footer">
-        <div>同一手机号提交的单，可在「我的报障」输入后四位随时查询</div>
+        <div>同一手机号提交的单，可在「我的报障」输入手机号查询所有房间的报障单</div>
         <div>维修完成后请报障人本人确认并手写签名</div>
       </div>
     </div>
@@ -194,6 +225,8 @@ const scannedRoom = ref(null)
 const recent = ref(0)
 const rooms = ref([])
 const devices = ref([])
+const deviceItems = ref([])
+const selectedFaults = ref([])
 const faultTypes = ref([])
 const error = ref('')
 const submitting = ref(false)
@@ -227,7 +260,38 @@ const rules = {
 const qr = route.params.qr
 const selectedRoom = computed(() => rooms.value.find((r) => r.id === form.room_id) || null)
 const isScannedRoom = computed(() => scannedRoom.value && form.room_id === scannedRoom.value.id)
-const quickDevices = computed(() => devices.value.slice(0, 8))
+const quickDevices = computed(() => {
+  if (deviceItems.value.length) return deviceItems.value
+  return devices.value.map((name) => ({ name, common_faults: [], default_fault_type: '' }))
+})
+const matchedDevice = computed(
+  () => deviceItems.value.find((d) => d.name === form.device.trim()) || null
+)
+
+watch(
+  () => form.device,
+  (val, oldVal) => {
+    if ((val || '').trim() !== (oldVal || '').trim()) {
+      selectedFaults.value = []
+      const hit = deviceItems.value.find((d) => d.name === (val || '').trim())
+      if (hit && hit.default_fault_type) {
+        form.fault_type = hit.default_fault_type
+      }
+    }
+  }
+)
+
+function pickDevice(item) {
+  form.device = item.name
+  selectedFaults.value = []
+  form.fault_type = item.default_fault_type || '其他'
+}
+
+function toggleFault(fault) {
+  const idx = selectedFaults.value.indexOf(fault)
+  if (idx >= 0) selectedFaults.value.splice(idx, 1)
+  else selectedFaults.value.push(fault)
+}
 
 onMounted(async () => {
   try {
@@ -236,6 +300,7 @@ onMounted(async () => {
     recent.value = info.recent_30d
     rooms.value = meta.rooms
     devices.value = meta.devices
+    deviceItems.value = meta.device_items || []
     faultTypes.value = meta.fault_types
     form.room_id = info.room.id
     document.title = `${info.room.building}${info.room.floor}层${info.room.room_no}室 · 设备报障`
@@ -369,6 +434,14 @@ async function submit() {
       return
     }
   }
+  const faultParts = []
+  if (selectedFaults.value.length) faultParts.push(selectedFaults.value.join('、'))
+  if (form.description.trim()) faultParts.push(form.description.trim())
+  const fullDesc = faultParts.join('；')
+  if (!fullDesc) {
+    ElMessage.warning('请选择常见故障现象或手动填写故障描述')
+    return
+  }
   submitting.value = true
   try {
     const res = await api.createTicket({
@@ -376,7 +449,7 @@ async function submit() {
       room_id: form.room_id,
       device: form.device,
       fault_type: form.fault_type,
-      description: form.description,
+      description: fullDesc,
       contact_name: form.contact_name,
       contact_phone: form.contact_phone,
       expect_time: expectText(),
@@ -396,6 +469,7 @@ function resetForm() {
   form.device = ''
   form.fault_type = ''
   form.description = ''
+  selectedFaults.value = []
   form.expect_mode = 'asap'
   form.expect_time = null
   form.photos = []
@@ -520,5 +594,11 @@ function resetForm() {
 
 .expect-group :deep(.el-radio-button) {
   margin: 0;
+}
+.chip.active {
+  background: #eaf1ff;
+  border-color: #2f6feb;
+  color: #2f6feb;
+  font-weight: 600;
 }
 </style>

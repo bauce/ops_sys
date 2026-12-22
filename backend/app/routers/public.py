@@ -1,5 +1,6 @@
 """面向报障人（免登录）的接口。"""
 import json
+import re
 import sqlite3
 import time
 from datetime import datetime, timedelta
@@ -16,15 +17,19 @@ router = APIRouter(prefix="/api/public", tags=["public"])
 
 PUBLIC_FIELDS = (
     "id, code, status, location, device, fault_type, description, contact_name,"
-    " contact_phone, expect_time, photos, created_at, accepted_at, started_at,"
+    " contact_phone, expect_time, photos, videos, created_at, accepted_at, started_at,"
     " finished_at, confirm_at, rating, confirm_comment, signature, fault_cause,"
     " solve_note, room_id, assignee_id, dispatcher_id, reporter_id"
 )
 
-# 简单的内存限流：同一匿名身份 10 分钟内最多查询 10 次
+# 简单的内存限流：同一匿名身份 10 分钟内最多查询 20 次
 _LOOKUP_LOG: dict = {}
 _LOOKUP_WINDOW = 600
-_LOOKUP_LIMIT = 10
+_LOOKUP_LIMIT = 20
+
+
+def normalize_phone(phone: str) -> str:
+    return re.sub(r"[\s\-()+]+", "", (phone or "").strip())
 
 
 def _rate_limited(key: str) -> bool:
@@ -60,6 +65,10 @@ def public_ticket(conn: sqlite3.Connection, row, is_owner: bool) -> dict:
         data["photos"] = json.loads(data.get("photos") or "[]")
     except (TypeError, ValueError):
         data["photos"] = []
+    try:
+        data["videos"] = json.loads(data.get("videos") or "[]")
+    except (TypeError, ValueError):
+        data["videos"] = []
     data["materials"] = [
         dict(m)
         for m in conn.execute(
@@ -115,12 +124,25 @@ def meta(conn: sqlite3.Connection = Depends(get_db)):
             "SELECT name FROM fault_types WHERE active = 1 ORDER BY sort, id"
         )
     ]
-    devices = [
-        r["name"]
-        for r in conn.execute(
-            "SELECT name FROM devices WHERE active = 1 ORDER BY sort, id"
-        )
-    ]
+    device_rows = conn.execute(
+        "SELECT id, name, common_faults, default_fault_type FROM devices"
+        " WHERE active = 1 ORDER BY sort, id"
+    ).fetchall()
+    devices = [r["name"] for r in device_rows]
+    device_items = []
+    for r in device_rows:
+        try:
+            cf = json.loads(r["common_faults"] or "[]")
+            if not isinstance(cf, list):
+                cf = []
+        except (TypeError, ValueError):
+            cf = []
+        device_items.append({
+            "id": r["id"],
+            "name": r["name"],
+            "common_faults": [str(x).strip() for x in cf if str(x).strip()],
+            "default_fault_type": (r["default_fault_type"] or "").strip(),
+        })
     rooms = [
         {
             "id": r["id"],
@@ -134,7 +156,12 @@ def meta(conn: sqlite3.Connection = Depends(get_db)):
             "SELECT * FROM rooms WHERE active = 1 ORDER BY building, floor, room_no"
         )
     ]
-    return {"fault_types": fault_types, "devices": devices, "rooms": rooms}
+    return {
+        "fault_types": fault_types,
+        "devices": devices,
+        "device_items": device_items,
+        "rooms": rooms,
+    }
 
 
 @router.post("/tickets")
@@ -221,28 +248,26 @@ def my_tickets(
 
 @router.get("/lookup")
 def lookup_tickets(
-    tail: str,
-    room_id: int = 0,
+    phone: str = "",
+    tail: str = "",
     conn: sqlite3.Connection = Depends(get_db),
     reporter: dict = Depends(reporter_identity),
 ):
-    """扫码后凭手机号后四位找回本手机号提交过的报障单。"""
-    tail = (tail or "").strip()
-    if not (tail.isdigit() and len(tail) == 4):
-        raise HTTPException(status_code=400, detail="请输入手机号后四位")
+    """凭完整手机号查询所有房间中该号码提交过的报障单。"""
+    raw = (phone or tail or "").strip()
+    norm = normalize_phone(raw)
+    if not (norm.isdigit() and 7 <= len(norm) <= 20):
+        raise HTTPException(status_code=400, detail="请输入完整的报障手机号")
     if _rate_limited(reporter["token_hash"]):
         raise HTTPException(status_code=429, detail="查询过于频繁，请稍后再试")
 
     sql = (
         f"SELECT {PUBLIC_FIELDS} FROM tickets"
-        " WHERE substr(contact_phone, -4) = ?"
+        " WHERE replace(replace(replace(replace(replace(contact_phone, '-', ''), ' ', ''), '+', ''), '(', ''), ')', '') = ?"
+        " OR contact_phone = ?"
+        " ORDER BY id DESC LIMIT 100"
     )
-    params: list = [tail]
-    if room_id:
-        sql += " AND room_id = ?"
-        params.append(room_id)
-    sql += " ORDER BY id DESC LIMIT 30"
-    rows = conn.execute(sql, params).fetchall()
+    rows = conn.execute(sql, (norm, raw)).fetchall()
     return {
         "items": [
             public_ticket(conn, r, r["reporter_id"] == reporter["id"]) for r in rows
@@ -254,6 +279,7 @@ def lookup_tickets(
 @router.get("/ticket/{code}")
 def get_ticket(
     code: str,
+    phone: str = "",
     tail: str = "",
     conn: sqlite3.Connection = Depends(get_db),
     reporter: dict = Depends(reporter_identity),
@@ -268,8 +294,9 @@ def get_ticket(
         real = conn.execute(
             "SELECT contact_phone FROM tickets WHERE id = ?", (row["id"],)
         ).fetchone()["contact_phone"]
-        if not tail or not tail.isdigit() or real[-4:] != tail[-4:]:
-            raise HTTPException(status_code=403, detail="请填写报障手机号后四位")
+        norm = normalize_phone(phone or tail)
+        if not (norm.isdigit() and len(norm) >= 7 and norm == normalize_phone(real)):
+            raise HTTPException(status_code=403, detail="请填写完整的报障手机号")
     return public_ticket(conn, row, is_owner)
 
 
@@ -277,6 +304,7 @@ def get_ticket(
 def confirm_ticket(
     code: str,
     payload: ConfirmIn,
+    phone: str = "",
     tail: str = "",
     conn: sqlite3.Connection = Depends(get_db),
     reporter: dict = Depends(reporter_identity),
@@ -287,7 +315,8 @@ def confirm_ticket(
     if not row:
         raise HTTPException(status_code=404, detail="未找到该报障单")
     is_owner = row["reporter_id"] == reporter["id"]
-    if not is_owner and (not tail or row["contact_phone"][-4:] != tail[-4:]):
+    norm = normalize_phone(phone or tail)
+    if not is_owner and not (norm.isdigit() and len(norm) >= 7 and norm == normalize_phone(row["contact_phone"])):
         raise HTTPException(status_code=403, detail="无权确认该工单")
     if row["status"] == "confirmed":
         raise HTTPException(status_code=400, detail="该工单已确认")
@@ -318,6 +347,7 @@ def confirm_ticket(
 @router.post("/ticket/{code}/cancel")
 def cancel_ticket(
     code: str,
+    phone: str = "",
     conn: sqlite3.Connection = Depends(get_db),
     reporter: dict = Depends(reporter_identity),
 ):
@@ -326,7 +356,9 @@ def cancel_ticket(
     ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="未找到该报障单")
-    if row["reporter_id"] != reporter["id"]:
+    norm = normalize_phone(phone)
+    phone_ok = norm.isdigit() and len(norm) >= 7 and norm == normalize_phone(row["contact_phone"])
+    if row["reporter_id"] != reporter["id"] and not phone_ok:
         raise HTTPException(status_code=403, detail="只能撤销本人提交的报障")
     if row["status"] not in ("pending",):
         raise HTTPException(status_code=400, detail="工单已受理，无法撤销，请联系运维人员")

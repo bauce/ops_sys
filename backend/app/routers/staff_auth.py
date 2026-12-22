@@ -10,10 +10,16 @@ from ..schemas import EmailConfigIn, EmailTestIn, LoginIn, StaffIn
 from ..test_mode import is_test_mode
 from ..permissions import (
     ALL_PERMISSIONS,
+    BUILTIN_PERMISSIONS,
+    EDITABLE_BUILTIN_ROLES,
     PERMISSION_CATALOG,
     PERMISSION_NAMES,
     custom_roles_for,
+    get_builtin_permissions,
+    has_custom_builtin_permissions,
     parse_ids,
+    reset_builtin_permissions,
+    save_builtin_permissions,
     split_perms,
 )
 from ..security import (
@@ -390,12 +396,52 @@ def list_custom_roles(
             (f"%,{row['id']},%",),
         ).fetchone()[0]
         items.append(item)
-    return {"items": items, "permissions": {
-        "groups": [
-            {"group": group, "items": [{"key": k, "name": n} for k, n in items]}
-            for group, items in PERMISSION_CATALOG
-        ]
-    }}
+    builtin_items = []
+    for role_key in ("admin", "dispatcher", "engineer"):
+        perms = sorted(get_builtin_permissions(conn, role_key))
+        defaults = sorted(BUILTIN_PERMISSIONS.get(role_key, set()))
+        user_count = conn.execute(
+            "SELECT COUNT(*) FROM staff WHERE active = 1"
+            " AND (',' || COALESCE(NULLIF(roles, ''), role) || ',') LIKE ?",
+            (f"%,{role_key},%",),
+        ).fetchone()[0]
+        builtin_items.append({
+            "key": role_key,
+            "name": ROLE_NAMES.get(role_key, role_key),
+            "editable": role_key in EDITABLE_BUILTIN_ROLES,
+            "is_customized": has_custom_builtin_permissions(conn, role_key),
+            "permissions": perms,
+            "permission_names": [PERMISSION_NAMES.get(p, p) for p in perms],
+            "default_permissions": defaults,
+            "user_count": user_count,
+        })
+    return {
+        "builtin_roles": builtin_items,
+        "items": items,
+        "permissions": {
+            "groups": [
+                {"group": group, "items": [{"key": k, "name": n} for k, n in items]}
+                for group, items in PERMISSION_CATALOG
+            ]
+        },
+    }
+
+
+@router.put("/builtin-roles/{role_key}")
+def update_builtin_role(
+    role_key: str,
+    payload: dict,
+    conn: sqlite3.Connection = Depends(get_db),
+    staff: dict = Depends(require_roles("admin")),
+):
+    if role_key not in EDITABLE_BUILTIN_ROLES:
+        raise HTTPException(status_code=400, detail="仅支持自定义报障受理员和运维工程师的权限")
+    if payload.get("reset"):
+        perms = reset_builtin_permissions(conn, role_key)
+    else:
+        perms = save_builtin_permissions(conn, role_key, payload.get("permissions") or [])
+    conn.commit()
+    return {"ok": True, "permissions": perms}
 
 
 @router.post("/custom-roles")

@@ -123,6 +123,7 @@
           </div>
           <div class="gap-8">
             <el-tag v-if="detail.source === 'phone'" type="info" effect="plain" size="large">电话代录</el-tag>
+            <el-tag v-else-if="detail.source === 'self'" type="success" effect="plain" size="large">自主报障</el-tag>
             <el-tag :type="statusMeta(detail.status).type" effect="light" size="large">
               {{ detail.status_text }}
             </el-tag>
@@ -171,6 +172,31 @@
           </div>
         </div>
 
+        <template v-if="detail.asset">
+          <div class="sub-label">关联设备台账</div>
+          <div class="asset-card">
+            <div class="asset-head">
+              <div>
+                <span class="mono" style="font-size: 12px; color: var(--brand); margin-right: 6px">{{ detail.asset.code }}</span>
+                <b>{{ detail.asset.name }}</b>
+                <el-tag size="small" effect="light" style="margin-left: 6px">{{ detail.asset.status }}</el-tag>
+              </div>
+              <el-button
+                link
+                type="primary"
+                size="small"
+                @click="$router.push({ path: '/admin/assets', query: { keyword: detail.asset.code } })"
+              >查看台账</el-button>
+            </div>
+            <div class="muted" style="font-size: 12.5px; margin-top: 4px">
+              <span v-if="detail.asset.brand_model">{{ detail.asset.brand_model }}</span>
+              <span v-if="detail.asset.brand_model && (detail.asset.location || detail.asset.rack_position)"> · </span>
+              <span v-if="detail.asset.location">{{ detail.asset.location }}</span>
+              <span v-if="detail.asset.rack_position"> {{ detail.asset.rack_position }}</span>
+            </div>
+          </div>
+        </template>
+
         <template v-if="detail.description">
           <div class="sub-label">故障描述</div>
           <div class="note-box">{{ detail.description }}</div>
@@ -187,6 +213,21 @@
               fit="cover"
               style="width: 110px; height: 110px; border-radius: 8px; border: 1px solid var(--line)"
             />
+          </div>
+        </template>
+
+        <template v-if="detail.videos?.length">
+          <div class="sub-label">现场视频</div>
+          <div class="video-list">
+            <video
+              v-for="(v, i) in detail.videos"
+              :key="i"
+              :src="v"
+              controls
+              preload="metadata"
+              playsinline
+              class="ticket-video"
+            ></video>
           </div>
         </template>
 
@@ -250,8 +291,8 @@
             <el-button type="danger" plain @click="closeVisible = true">关闭工单</el-button>
           </template>
           <template v-else-if="['accepted', 'processing'].includes(detail.status)">
-            <el-button v-if="detail.status === 'accepted'" @click="start">开始处理</el-button>
-            <el-button type="primary" @click="openFinish">提交处理结果</el-button>
+            <el-button v-if="detail.status === 'accepted' && canHandle" @click="start">开始处理</el-button>
+            <el-button v-if="canHandle" type="primary" @click="openFinish">提交处理结果</el-button>
             <el-button v-if="canDispatch" @click="openAssign()">改派</el-button>
             <el-button v-if="canDispatch" type="danger" plain @click="closeVisible = true">关闭工单</el-button>
           </template>
@@ -352,7 +393,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Close, Delete, Plus, Refresh, Search } from '@element-plus/icons-vue'
 import { api } from '../api'
 import { auth } from '../store'
-import { canDispatch as canDispatchRole, fmtTime, hasRole, statusMeta } from '../utils'
+import { can, canDispatch as canDispatchRole, fmtTime, statusMeta } from '../utils'
 
 const route = useRoute()
 const items = ref([])
@@ -387,7 +428,7 @@ const submitting = ref(false)
 const canDispatch = computed(() => canDispatchRole(auth.staff))
 const canHandle = computed(() => {
   if (!detail.value || !auth.staff) return false
-  if (hasRole(auth.staff, 'admin') || hasRole(auth.staff, 'dispatcher')) return true
+  if (can(auth.staff, 'ticket.dispatch')) return true
   return detail.value.assignee_id === auth.staff.id
 })
 
@@ -534,5 +575,29 @@ async function doClose() {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
+}
+.asset-card {
+  background: #f6f9ff;
+  border: 1px solid #e1ebfa;
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.asset-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.video-list {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ticket-video {
+  width: min(260px, 100%);
+  max-height: 180px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #000;
 }
 </style>

@@ -89,6 +89,19 @@ def ticket_detail(conn: sqlite3.Connection, ticket_id: int):
         data["photos"] = json.loads(data.get("photos") or "[]")
     except (TypeError, ValueError):
         data["photos"] = []
+    try:
+        data["videos"] = json.loads(data.get("videos") or "[]")
+    except (TypeError, ValueError):
+        data["videos"] = []
+    data["asset"] = None
+    if data.get("asset_id"):
+        ast = conn.execute(
+            "SELECT id, code, name, category, brand_model, location, rack_position, status"
+            " FROM assets WHERE id = ?",
+            (data["asset_id"],),
+        ).fetchone()
+        if ast:
+            data["asset"] = dict(ast)
     data["materials"] = [
         dict(m)
         for m in conn.execute(
