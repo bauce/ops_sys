@@ -1,16 +1,17 @@
 """测试环境模拟数据：工单、设备台账、物资领用。
 
-仅在 OPS_SEED_TEST_DATA=1 时执行；首次执行后写入 WOT 前缀工单，重复启动不会重复插入。
+测试模式下每次启动刷新 WOT 工单时间，保留原有领用记录和库存。
 """
 import base64
 import io
 import os
-import random
+import re
 from datetime import datetime, timedelta
 
 from .crypto import encrypt
 from .db import connect, now
 from .security import hash_password
+from .test_mode import is_test_mode
 
 PREFIX = "WOT"
 
@@ -42,6 +43,32 @@ def _ticket_code(day: datetime, n: int) -> str:
     return f"{PREFIX}{day.strftime('%Y%m%d')}{n:03d}"
 
 
+def _refresh_times(conn, ticket, code, created, current):
+    """平移工单及关联记录的时间，避免再次扣减库存。"""
+    delta = created - datetime.fromisoformat(ticket["created_at"])
+
+    def shift(value):
+        if not value:
+            return value
+        return _fmt(min(current, datetime.fromisoformat(value) + delta))
+
+    fields = ("created_at", "updated_at", "accepted_at", "started_at", "finished_at", "confirm_at")
+    conn.execute(
+        "UPDATE tickets SET code=?, created_at=?, updated_at=?, accepted_at=?, "
+        "started_at=?, finished_at=?, confirm_at=? WHERE id=?",
+        (code, *(shift(ticket[field]) for field in fields), ticket["id"]),
+    )
+    for table in ("ticket_logs", "ticket_materials", "stock_logs", "transfers"):
+        columns = ("created_at", "resolved_at") if table == "transfers" else ("created_at",)
+        assignments = ", ".join(f"{col}=?" for col in columns)
+        rows = conn.execute(f"SELECT * FROM {table} WHERE ticket_id=?", (ticket["id"],)).fetchall()
+        for row in rows:
+            conn.execute(
+                f"UPDATE {table} SET {assignments} WHERE id=?",
+                (*(shift(row[col]) for col in columns), row["id"]),
+            )
+
+
 def seed(conn) -> dict:
     rooms = [dict(r) for r in conn.execute("SELECT * FROM rooms WHERE active = 1 ORDER BY id")]
     faults = [r["name"] for r in conn.execute("SELECT name FROM fault_types WHERE active = 1 ORDER BY sort, id")]
@@ -71,7 +98,6 @@ def seed(conn) -> dict:
     engineers = [s for s in staff if "engineer" in (s["roles"] or s["role"]).split(",")]
     dispatchers = [s for s in staff if "dispatcher" in (s["roles"] or s["role"]).split(",")]
 
-    random.seed(20261109)
     dispatcher = dispatchers[0] if dispatchers else engineers[0]
     contacts = [
         ("王小明", "13911001001"), ("李静", "13911001002"), ("赵强", "13911001003"),
@@ -94,12 +120,27 @@ def seed(conn) -> dict:
               "配置错误，恢复默认配置", "灰尘堆积，清理后恢复"]
     plans = ["pending"] * 6 + ["accepted"] * 4 + ["processing"] * 4 + ["pending_confirm"] * 4 + ["confirmed"] * 4 + ["cancelled"] * 2
     sig = _signature()
-    base = datetime.now() - timedelta(days=7)
+    current = datetime.now().replace(microsecond=0)
+    today = current.replace(hour=0, minute=0, second=0)
+    base = today - timedelta(days=6)
+    existing = {}
+    for ticket in conn.execute("SELECT * FROM tickets WHERE code LIKE ?", (PREFIX + "%",)):
+        if re.fullmatch(rf"{PREFIX}\d{{8}}\d{{3}}", ticket["code"]):
+            existing[int(ticket["code"][-3:])] = ticket
     count = 0
     material_used = 0
 
     for i, status in enumerate(plans, start=1):
-        created = base + timedelta(days=(i - 1) % 7, hours=8 + (i * 3) % 9, minutes=(i * 7) % 60)
+        # 今天安排待受理工单，其余分布在前六天，留足处理和确认时间。
+        if i <= 3:
+            created = today + timedelta(seconds=int((current - today).total_seconds()) * i // 4)
+        else:
+            created = base + timedelta(days=(i - 4) % 6, hours=8 + (i * 3) % 9, minutes=(i * 7) % 60)
+        code = _ticket_code(created, i)
+        if i in existing:
+            _refresh_times(conn, existing[i], code, created, current)
+            count += 1
+            continue
         accepted = created + timedelta(minutes=12)
         started = accepted + timedelta(minutes=25)
         finished = started + timedelta(minutes=45)
@@ -128,7 +169,7 @@ def seed(conn) -> dict:
                fault_cause, solve_note, created_at, updated_at, expect_time, signature, source, photos)
                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
-                _ticket_code(created, i), room["id"], location, devices[i % len(devices)],
+                code, room["id"], location, devices[i % len(devices)],
                 faults[i % len(faults)], descs[i % len(descs)], contact, phone, status,
                 dispatcher_id, assignee_id, accepted_at, started_at, finished_at, confirm_at,
                 5 if status == "confirmed" else 0,
@@ -175,6 +216,10 @@ def seed(conn) -> dict:
                     (tid, mat["id"], mat["name"], mat["spec"], mat["unit"], 1, finished_at),
                 )
 
+    if existing:
+        conn.commit()
+        return {"tickets": count, "assets": 0, "materials_used": material_used}
+
     # 设备台账
     assets = [
         ("TEST-0001", "测试核心交换机", "网络设备", "华为 S5735", "TST-SW-001", "A01 机柜 U12", "https://10.10.99.1", "192.168.99.1", "admin"),
@@ -209,12 +254,10 @@ def seed(conn) -> dict:
 
 
 def maybe_seed_test_data() -> None:
-    if not _enabled():
+    if not is_test_mode() or not _enabled():
         return
     conn = connect()
     try:
-        if conn.execute("SELECT 1 FROM tickets WHERE code LIKE ? LIMIT 1", (PREFIX + "%",)).fetchone():
-            return
         result = seed(conn)
         if result["tickets"]:
             print(f"[test-seed] tickets={result['tickets']} assets={result['assets']} materials={result['materials_used']}")
