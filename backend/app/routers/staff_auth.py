@@ -1,11 +1,14 @@
 """运维人员登录、账号管理与系统设置（含邮件配置）。"""
 import json
+import math
 import os
 import sqlite3
+import time
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from .. import auto_confirm, mailer
+from ..crypto import encrypt
 from ..db import (
     available_drivers,
     db_env_managed,
@@ -21,7 +24,7 @@ from ..db import (
     set_setting,
     test_connection,
 )
-from ..schemas import EmailConfigIn, EmailTestIn, LoginIn, StaffIn
+from ..schemas import ChangePasswordIn, EmailConfigIn, EmailTestIn, LoginIn, StaffIn
 from ..test_mode import is_test_mode
 from ..permissions import (
     ALL_PERMISSIONS,
@@ -57,24 +60,74 @@ router = APIRouter(prefix="/api/staff", tags=["staff"])
 
 MANAGER_ROLES = ("admin", "dispatcher")
 
+# 简单的登录失败限流：10 分钟内同一 IP 或 (IP, username) 最多失败 10 次
+_LOGIN_FAILS: dict = {}
+_LOGIN_WINDOW = 600
+_LOGIN_MAX_FAILS = 10
+
+
+def _client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for", "")
+    if fwd:
+        return fwd.split(",", 1)[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _prune_fails(key: str, now_ts: float) -> list:
+    hits = [t for t in _LOGIN_FAILS.get(key, []) if now_ts - t < _LOGIN_WINDOW]
+    if hits:
+        _LOGIN_FAILS[key] = hits
+    else:
+        _LOGIN_FAILS.pop(key, None)
+    return hits
+
+
+def _is_login_limited(ip: str, username: str) -> bool:
+    now_ts = time.time()
+    return (
+        len(_prune_fails(f"ip:{ip}", now_ts)) >= _LOGIN_MAX_FAILS
+        or len(_prune_fails(f"user:{ip}:{username}", now_ts)) >= _LOGIN_MAX_FAILS
+    )
+
+
+def _record_login_fail(ip: str, username: str) -> None:
+    now_ts = time.time()
+    for key in (f"ip:{ip}", f"user:{ip}:{username}"):
+        hits = _prune_fails(key, now_ts)
+        hits.append(now_ts)
+        _LOGIN_FAILS[key] = hits
+
+
+def _clear_login_fail(ip: str, username: str) -> None:
+    _LOGIN_FAILS.pop(f"user:{ip}:{username}", None)
+
 
 @router.post("/login")
 def login(
     payload: LoginIn,
+    request: Request,
     response: Response,
     conn: sqlite3.Connection = Depends(get_db),
 ):
+    username = payload.username.strip()
+    ip = _client_ip(request)
+    if not is_test_mode() and _is_login_limited(ip, username):
+        raise HTTPException(status_code=429, detail="登录失败次数过多，请稍后再试")
     row = conn.execute(
-        "SELECT * FROM staff WHERE username = ?", (payload.username.strip(),)
+        "SELECT * FROM staff WHERE username = ?", (username,)
     ).fetchone()
     if not row:
+        if not is_test_mode():
+            _record_login_fail(ip, username)
         raise HTTPException(status_code=400, detail="账号或密码错误")
     if not row["active"]:
         raise HTTPException(status_code=403, detail="账号已停用")
     # 测试环境：跳过密码校验，便于快速切换角色
     if not is_test_mode() and not verify_password(payload.password, row["pwd_salt"], row["pwd_hash"]):
+        _record_login_fail(ip, username)
         raise HTTPException(status_code=400, detail="账号或密码错误")
-    create_session(conn, row["id"], response)
+    _clear_login_fail(ip, username)
+    create_session(conn, row["id"], response, request)
     data = dict(row)
     data["roles"] = parse_roles(data["roles"], data["role"])
     apply_duty_role(conn, data)
@@ -155,6 +208,38 @@ def me(staff: dict = Depends(current_staff)):
     }
 
 
+@router.post("/me/password")
+def change_password(
+    payload: ChangePasswordIn,
+    request: Request,
+    conn: sqlite3.Connection = Depends(get_db),
+    staff: dict = Depends(current_staff),
+):
+    row = conn.execute("SELECT * FROM staff WHERE id = ?", (staff["id"],)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    if not is_test_mode():
+        if not verify_password(payload.old_password, row["pwd_salt"], row["pwd_hash"]):
+            raise HTTPException(status_code=400, detail="原密码错误")
+    if verify_password(payload.new_password, row["pwd_salt"], row["pwd_hash"]):
+        raise HTTPException(status_code=400, detail="新密码不能与原密码相同")
+    salt = os.urandom(16).hex()
+    conn.execute(
+        "UPDATE staff SET pwd_hash = ?, pwd_salt = ? WHERE id = ?",
+        (hash_password(payload.new_password, salt), salt, staff["id"]),
+    )
+    current_token = request.cookies.get(COOKIE_STAFF)
+    if current_token:
+        conn.execute(
+            "DELETE FROM sessions WHERE staff_id = ? AND token_hash != ?",
+            (staff["id"], sha256(current_token)),
+        )
+    else:
+        conn.execute("DELETE FROM sessions WHERE staff_id = ?", (staff["id"],))
+    conn.commit()
+    return {"ok": True}
+
+
 @router.get("/users")
 def list_users(
     conn: sqlite3.Connection = Depends(get_db),
@@ -222,8 +307,8 @@ def _check_manage_permission(staff: dict, target) -> None:
         return
     if has_perm(staff, "user.manage"):
         target_roles = parse_roles(target["roles"], target["role"])
-        if set(target_roles) - {"engineer"}:
-            raise HTTPException(status_code=403, detail="只能维护运维工程师账号")
+        if set(target_roles) - {"engineer"} or parse_ids(target["custom_role_ids"]):
+            raise HTTPException(status_code=403, detail="只能维护普通运维工程师账号")
         return
     raise HTTPException(status_code=403, detail="没有操作权限")
 
@@ -260,10 +345,15 @@ def update_user(
 
     fields, values = [], []
     if "role_ids" in payload:
-        if not has_role(staff, "admin"):
+        existing_role_ids = parse_ids(row["custom_role_ids"])
+        requested_role_ids = parse_ids(payload.get("role_ids") or [])
+        if has_role(staff, "admin"):
+            role_ids = [r["id"] for r in custom_roles_for(conn, payload.get("role_ids") or [])]
+            payload["custom_role_ids"] = ",".join(str(x) for x in role_ids)
+        elif requested_role_ids != existing_role_ids:
             raise HTTPException(status_code=403, detail="只有管理员可以分配自定义角色")
-        role_ids = [r["id"] for r in custom_roles_for(conn, payload.get("role_ids") or [])]
-        payload["custom_role_ids"] = ",".join(str(x) for x in role_ids)
+        else:
+            payload.pop("role_ids", None)
     for key in ("name", "role", "roles", "custom_role_ids", "phone", "email", "active"):
         if key in payload:
             fields.append(f"{key} = ?")
@@ -365,8 +455,25 @@ def get_settings(
     conn: sqlite3.Connection = Depends(get_db),
     staff: dict = Depends(current_staff),
 ):
-    return {"public_base_url": get_setting(conn, "public_base_url"),
-            "auto_confirm_hours": auto_confirm.timeout_hours(conn)}
+    try:
+        sla_pending = int(get_setting(conn, "sla_pending_minutes", "15"))
+    except ValueError:
+        sla_pending = 15
+    try:
+        sla_accept = int(get_setting(conn, "sla_accept_minutes", "60"))
+    except ValueError:
+        sla_accept = 60
+    try:
+        sla_processing = float(get_setting(conn, "sla_processing_hours", "4"))
+    except ValueError:
+        sla_processing = 4.0
+    return {
+        "public_base_url": get_setting(conn, "public_base_url"),
+        "auto_confirm_hours": auto_confirm.timeout_hours(conn),
+        "sla_pending_minutes": sla_pending,
+        "sla_accept_minutes": sla_accept,
+        "sla_processing_hours": sla_processing,
+    }
 
 
 @router.put("/settings")
@@ -383,6 +490,27 @@ def update_settings(
     if "public_base_url" in payload:
         url = (payload.get("public_base_url") or "").strip().rstrip("/")
         set_setting(conn, "public_base_url", url)
+    if "sla_pending_minutes" in payload:
+        val = payload["sla_pending_minutes"]
+        if type(val) is not int or not 1 <= val <= 1440:
+            raise HTTPException(400, "待受理超时阈值须为 1 至 1440 的整数分钟")
+        set_setting(conn, "sla_pending_minutes", str(val))
+    if "sla_accept_minutes" in payload:
+        val = payload["sla_accept_minutes"]
+        if type(val) is not int or not 1 <= val <= 4320:
+            raise HTTPException(400, "上门超时阈值须为 1 至 4320 的整数分钟")
+        set_setting(conn, "sla_accept_minutes", str(val))
+    if "sla_processing_hours" in payload:
+        raw_val = payload["sla_processing_hours"]
+        if isinstance(raw_val, bool):
+            raise HTTPException(400, "处理超时阈值须为 0.5 至 720 的数字小时")
+        try:
+            fval = float(raw_val)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "处理超时阈值须为 0.5 至 720 的数字小时")
+        if not math.isfinite(fval) or not 0.5 <= fval <= 720:
+            raise HTTPException(400, "处理超时阈值须为 0.5 至 720 的数字小时")
+        set_setting(conn, "sla_processing_hours", str(fval))
     conn.commit()
     return {"ok": True, **get_settings(conn, admin)}
 
@@ -481,7 +609,7 @@ def update_email_settings(
         "mail_enabled": "1" if payload.mail_enabled else "0",
     }
     if payload.smtp_password:
-        data["smtp_password"] = payload.smtp_password
+        data["smtp_password"] = encrypt(conn, payload.smtp_password)
     for key, value in data.items():
         set_setting(conn, key, value)
     conn.commit()

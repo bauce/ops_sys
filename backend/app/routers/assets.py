@@ -129,7 +129,7 @@ def list_assets(
     page: int = 1,
     page_size: int = 30,
     conn: sqlite3.Connection = Depends(get_db),
-    staff: dict = Depends(current_staff),
+    staff: dict = Depends(require_permissions("asset.view", "asset.manage")),
 ):
     where, params = _filters(keyword, category, status, room_id)
     total = conn.execute(
@@ -148,7 +148,7 @@ def list_assets(
 @router.get("/meta")
 def meta(
     conn: sqlite3.Connection = Depends(get_db),
-    staff: dict = Depends(current_staff),
+    staff: dict = Depends(require_permissions("asset.view", "asset.manage")),
 ):
     rooms = [
         {
@@ -165,7 +165,7 @@ def meta(
 @router.get("/template.xlsx")
 def download_template(
     conn: sqlite3.Connection = Depends(get_db),
-    staff: dict = Depends(current_staff),
+    staff: dict = Depends(require_permissions("asset.view", "asset.manage")),
 ):
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill

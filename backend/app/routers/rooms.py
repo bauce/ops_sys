@@ -13,7 +13,7 @@ from fastapi.responses import HTMLResponse, Response
 
 from ..db import get_db, get_setting, now
 from ..schemas import RoomIn
-from ..security import COOKIE_STAFF, current_staff, require_permissions, require_roles, sha256
+from ..security import COOKIE_STAFF, current_staff, require_permissions, valid_staff_by_token
 
 router = APIRouter(prefix="/api/staff/rooms", tags=["rooms"])
 print_router = APIRouter(tags=["print"])
@@ -226,9 +226,7 @@ def print_rooms(
     conn: sqlite3.Connection = Depends(get_db),
 ):
     token = request.cookies.get(COOKIE_STAFF)
-    if not token or not conn.execute(
-        "SELECT 1 FROM sessions WHERE token_hash = ?", (sha256(token),)
-    ).fetchone():
+    if not valid_staff_by_token(conn, token):
         return HTMLResponse(
             "<meta charset='utf-8'><div style='font-family:sans-serif;padding:40px'>"
             "请先登录运维后台后再打开打印页面。<a href='/'>返回首页</a></div>",

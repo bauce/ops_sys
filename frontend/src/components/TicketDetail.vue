@@ -160,12 +160,20 @@
       </div>
     </template>
 
-    <div v-if="showActions" style="margin-top: 18px; display: flex; gap: 8px">
+    <div v-if="showActions" style="margin-top: 18px; display: flex; gap: 8px; flex-wrap: wrap">
       <el-button
         v-if="ticket.status === 'pending' && ticket.is_owner"
         @click="$emit('cancel')"
       >
         撤销报障
+      </el-button>
+      <el-button
+        v-if="ticket.can_confirm"
+        type="warning"
+        plain
+        @click="$emit('reject')"
+      >
+        未修好 / 退回
       </el-button>
       <el-button
         v-if="ticket.can_confirm"
@@ -185,7 +193,7 @@ defineProps({
   ticket: { type: Object, default: null },
   showActions: { type: Boolean, default: false },
 })
-defineEmits(['confirm', 'cancel'])
+defineEmits(['confirm', 'reject', 'cancel'])
 </script>
 
 <style scoped>

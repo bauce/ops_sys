@@ -1,12 +1,14 @@
 """按提交处理结果的时间，自动完成超时未确认的扫码报障。"""
 import asyncio
 import logging
+import time
 from contextlib import closing
 from datetime import datetime, timedelta
 
 from starlette.concurrency import run_in_threadpool
 
 from .db import connect, get_setting
+from .media import cleanup_orphan_uploads
 from .tickets_common import add_log
 
 NOTICE = "报障人员未及时确认，已由系统自动确认完成"
@@ -50,13 +52,28 @@ def confirm_due(current=None):
         return completed
 
 
+def _cleanup_uploads_job():
+    with closing(connect()) as conn:
+        return cleanup_orphan_uploads(conn)
+
+
 async def run_auto_confirm(stop: asyncio.Event):
+    last_cleanup = 0.0
     while not stop.is_set():
         try:
             if await run_in_threadpool(confirm_due) == BATCH_SIZE:
                 continue
         except Exception:
             logger.exception("检查超时待确认工单失败，下一分钟重试")
+        now_ts = time.monotonic()
+        if last_cleanup == 0.0 or now_ts - last_cleanup >= 86400:
+            last_cleanup = now_ts
+            try:
+                removed = await run_in_threadpool(_cleanup_uploads_job)
+                if removed:
+                    logger.info("已清理 %s 个孤儿上传文件", removed)
+            except Exception:
+                logger.exception("清理孤儿上传文件失败，将在下次周期重试")
         try:
             await asyncio.wait_for(stop.wait(), timeout=60)
         except asyncio.TimeoutError:

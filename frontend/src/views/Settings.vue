@@ -9,7 +9,7 @@
 
     <el-tabs v-model="activeTab" class="settings-tabs">
       <!-- 故障类型 / 常用设备 -->
-      <el-tab-pane label="故障类型与设备" name="dicts">
+      <el-tab-pane v-if="canUserManage" label="故障类型与设备" name="dicts">
         <div class="dicts-grid" style="align-items: start">
           <div class="section-card">
             <div class="card-title">
@@ -98,7 +98,7 @@
       </el-tab-pane>
 
       <!-- 物资分类 -->
-      <el-tab-pane label="物资分类" name="categories">
+      <el-tab-pane v-if="canMatManage" label="物资分类" name="categories">
         <div class="section-card">
           <div class="card-title">
             <span>物资分类与编号前缀</span>
@@ -124,7 +124,7 @@
         </div>
       </el-tab-pane>
 
-      <el-tab-pane v-if="isAdmin" label="工单确认" name="confirmation">
+      <el-tab-pane v-if="isAdmin" label="工单与 SLA" name="confirmation">
         <div class="section-card">
           <div class="card-title">扫码报障自动确认</div>
           <p class="muted">从运维人员提交处理结果时起计时。超时后系统自动结单，保留原处理说明，追加自动确认原因，不代填评分和签名。</p>
@@ -137,6 +137,33 @@
           <p class="muted">默认 72 小时，设为 0 关闭。电话和自主报障仍需授权人员确认。</p>
           <el-alert v-if="confirmHours > 0" type="warning" :closable="false" show-icon
                     title="时限适用于已有待确认扫码工单。系统每分钟检查一次，已超时的工单将在下次检查时自动完成。" />
+        </div>
+
+        <div class="section-card" style="margin-top: 16px">
+          <div class="card-title">SLA 超时预警阈值</div>
+          <p class="muted" style="font-size: 13px; margin-top: -6px">
+            用于报障实时大屏超时预警卡片以及运维报表「超时未受理」统计口径。
+          </p>
+          <el-form label-position="top" style="max-width: 680px; margin-top: 14px">
+            <el-row :gutter="16">
+              <el-col :xs="24" :sm="8">
+                <el-form-item label="待受理超时（分钟）">
+                  <el-input-number v-model="slaForm.sla_pending_minutes" :min="1" :max="1440" :precision="0" :disabled="!settingsReady" style="width: 100%" />
+                </el-form-item>
+              </el-col>
+              <el-col :xs="24" :sm="8">
+                <el-form-item label="上门超时（分钟）">
+                  <el-input-number v-model="slaForm.sla_accept_minutes" :min="1" :max="4320" :precision="0" :disabled="!settingsReady" style="width: 100%" />
+                </el-form-item>
+              </el-col>
+              <el-col :xs="24" :sm="8">
+                <el-form-item label="处理超时（小时）">
+                  <el-input-number v-model="slaForm.sla_processing_hours" :min="0.5" :max="720" :step="0.5" :disabled="!settingsReady" style="width: 100%" />
+                </el-form-item>
+              </el-col>
+            </el-row>
+            <el-button type="primary" :loading="saving" :disabled="!settingsReady" @click="saveSla">保存 SLA 配置</el-button>
+          </el-form>
         </div>
       </el-tab-pane>
 
@@ -334,7 +361,7 @@
       </el-tab-pane>
 
       <!-- 账号 -->
-      <el-tab-pane label="运维账号" name="accounts">
+      <el-tab-pane v-if="canUserManage" label="运维账号" name="accounts">
         <div class="section-card">
           <div class="card-title">
             <span>{{ isAdmin ? '运维账号' : '运维工程师' }}</span>
@@ -517,9 +544,9 @@
         </el-row>
         <el-form-item label="角色（可多选，如同时是受理员与工程师）" required>
           <el-checkbox-group v-model="createForm.roles" :disabled="!isAdmin">
-            <el-checkbox label="engineer">运维工程师</el-checkbox>
-            <el-checkbox label="dispatcher">报障受理员</el-checkbox>
-            <el-checkbox label="admin">系统管理员</el-checkbox>
+            <el-checkbox value="engineer">运维工程师</el-checkbox>
+            <el-checkbox value="dispatcher">报障受理员</el-checkbox>
+            <el-checkbox value="admin">系统管理员</el-checkbox>
           </el-checkbox-group>
         </el-form-item>
         <el-form-item v-if="isAdmin" label="自定义角色（可多选）">
@@ -550,9 +577,9 @@
           <el-col :span="12">
             <el-form-item label="角色">
               <el-checkbox-group v-model="editUserForm.roles" :disabled="!isAdmin">
-                <el-checkbox label="engineer">运维工程师</el-checkbox>
-                <el-checkbox label="dispatcher">受理员</el-checkbox>
-                <el-checkbox label="admin">管理员</el-checkbox>
+                <el-checkbox value="engineer">运维工程师</el-checkbox>
+                <el-checkbox value="dispatcher">受理员</el-checkbox>
+                <el-checkbox value="admin">管理员</el-checkbox>
               </el-checkbox-group>
             </el-form-item>
           </el-col>
@@ -633,7 +660,7 @@
           <div v-for="g in permissionGroups" :key="g.group" style="width: 100%; margin-bottom: 10px">
             <div style="font-size: 12px; color: var(--ink-3); margin-bottom: 4px">{{ g.group }}</div>
             <el-checkbox-group v-model="roleForm.permissions">
-              <el-checkbox v-for="p in g.items" :key="p.key" :label="p.key">{{ p.name }}</el-checkbox>
+              <el-checkbox v-for="p in g.items" :key="p.key" :value="p.key">{{ p.name }}</el-checkbox>
             </el-checkbox-group>
           </div>
         </el-form-item>
@@ -662,10 +689,12 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
 import { api } from '../api'
 import { auth } from '../store'
-import { hasRole } from '../utils'
+import { can, hasRole } from '../utils'
 
-const activeTab = ref('dicts')
 const isAdmin = computed(() => hasRole(auth.staff, 'admin'))
+const canUserManage = computed(() => can(auth.staff, 'user.manage'))
+const canMatManage = computed(() => can(auth.staff, 'material.manage') || can(auth.staff, 'material.approve'))
+const activeTab = ref(canUserManage.value ? 'dicts' : (canMatManage.value ? 'categories' : 'dicts'))
 
 const faultTypes = ref([])
 const devices = ref([])
@@ -677,6 +706,11 @@ const categoryForm = reactive({ id: null, name: '', prefix: '' })
 
 const baseUrl = ref('')
 const confirmHours = ref()
+const slaForm = reactive({
+  sla_pending_minutes: 15,
+  sla_accept_minutes: 60,
+  sla_processing_hours: 4,
+})
 const settingsReady = ref(false)
 const saving = ref(false)
 const users = ref([])
@@ -720,9 +754,19 @@ const deviceForm = reactive({ id: null, name: '', fault_types: [], common_faults
 const activeFaultTypeOptions = computed(() => faultTypes.value.filter((f) => f.active))
 
 onMounted(async () => {
-  await Promise.all([loadDicts(), loadCategories()])
-  await loadUsers()
-  if (isAdmin.value) await Promise.all([loadSettings(), loadDatabase(), loadEmail(), loadRoles()])
+  const tasks = []
+  if (canUserManage.value) {
+    tasks.push(loadDicts(), loadUsers())
+  }
+  if (canMatManage.value) {
+    tasks.push(loadCategories())
+  }
+  if (isAdmin.value) {
+    tasks.push(loadSettings(), loadDatabase(), loadEmail(), loadRoles())
+  }
+  await Promise.all(tasks)
+  if (canUserManage.value) activeTab.value = 'dicts'
+  else if (canMatManage.value) activeTab.value = 'categories'
 })
 
 async function loadDicts() {
@@ -879,9 +923,31 @@ async function loadSettings() {
     const s = await api.settings()
     baseUrl.value = s.public_base_url
     confirmHours.value = s.auto_confirm_hours
+    slaForm.sla_pending_minutes = s.sla_pending_minutes ?? 15
+    slaForm.sla_accept_minutes = s.sla_accept_minutes ?? 60
+    slaForm.sla_processing_hours = s.sla_processing_hours ?? 4
     settingsReady.value = true
   } catch (e) {
     ElMessage.error(e.message)
+  }
+}
+
+async function saveSla() {
+  saving.value = true
+  try {
+    const res = await api.saveSettings({
+      sla_pending_minutes: slaForm.sla_pending_minutes,
+      sla_accept_minutes: slaForm.sla_accept_minutes,
+      sla_processing_hours: slaForm.sla_processing_hours,
+    })
+    slaForm.sla_pending_minutes = res.sla_pending_minutes
+    slaForm.sla_accept_minutes = res.sla_accept_minutes
+    slaForm.sla_processing_hours = res.sla_processing_hours
+    ElMessage.success('SLA 超时阈值已保存')
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    saving.value = false
   }
 }
 
@@ -914,7 +980,11 @@ async function loadUsers() {
   loading.value = true
   try {
     const res = await api.users()
-    users.value = isAdmin.value ? res.items : res.items.filter((u) => (u.roles || [u.role]).includes('engineer'))
+    users.value = isAdmin.value
+      ? res.items
+      : res.items.filter(
+          (u) => !(u.roles || [u.role]).some((r) => r !== 'engineer') && !(u.role_ids || []).length
+        )
   } catch (e) {
     ElMessage.error(e.message)
   } finally {
@@ -1007,14 +1077,21 @@ async function saveUser() {
   }
   submitting.value = true
   try {
-    if (!editUserForm.roles.length) {
-      ElMessage.warning('请至少选择一个角色')
-      return
+    const payload = {
+      name: editUserForm.name,
+      phone: editUserForm.phone,
+      email: editUserForm.email,
     }
-    await api.updateUser(editUserForm.id, {
-      name: editUserForm.name, phone: editUserForm.phone,
-      email: editUserForm.email, roles: editUserForm.roles, role_ids: editUserForm.role_ids,
-    })
+    if (isAdmin.value) {
+      if (!editUserForm.roles.length) {
+        ElMessage.warning('请至少选择一个角色')
+        submitting.value = false
+        return
+      }
+      payload.roles = editUserForm.roles
+      payload.role_ids = editUserForm.role_ids
+    }
+    await api.updateUser(editUserForm.id, payload)
     ElMessage.success('已保存')
     editUserVisible.value = false
     await loadUsers()

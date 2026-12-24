@@ -82,6 +82,7 @@
           :key="t.id"
           class="ticket-card"
           :class="{ fresh: freshIds.has(t.id), overdue: t.overdue_reason }"
+          @click="openTicket(t)"
         >
           <div class="ticket-top">
             <span class="ticket-loc">{{ t.location }}</span>
@@ -121,9 +122,12 @@
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
 import { ensureAuth } from '../store'
+
+const router = useRouter()
 
 const clock = ref('')
 const dateText = ref('')
@@ -212,6 +216,10 @@ const viewTickets = computed(() => {
 
 function setView(next) {
   view.value = next
+}
+
+function openTicket(t) {
+  router.push({ path: '/admin/tickets', query: { open: t.id } })
 }
 
 function ago(minutes) {
@@ -568,7 +576,13 @@ function toggleFullscreen() {
   border: 1px solid rgba(120, 155, 210, 0.2);
   border-radius: 14px;
   padding: 14px 18px;
-  transition: all 0.3s;
+  transition: all 0.2s;
+  cursor: pointer;
+}
+
+.ticket-card:hover {
+  border-color: rgba(120, 170, 255, 0.65);
+  transform: translateY(-2px);
 }
 
 .ticket-card.fresh {

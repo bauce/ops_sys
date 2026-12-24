@@ -108,6 +108,20 @@ class StockIn(BaseModel):
     ticket_id: Optional[int] = None
 
 
+class StockAdjustIn(BaseModel):
+    target_stock: float
+    note: str = ""
+
+
+class RejectIn(BaseModel):
+    reason: str = Field(..., min_length=1, max_length=300)
+
+
+class ChangePasswordIn(BaseModel):
+    old_password: str = ""
+    new_password: str = Field(..., min_length=6, max_length=128)
+
+
 class ImportIn(BaseModel):
     content: str
     filename: str = ""
@@ -165,8 +179,3 @@ class SelfTicketIn(BaseModel):
     photos: List[str] = []
     videos: List[str] = []
     assignee_id: Optional[int] = None
-
-
-class TransferIn(BaseModel):
-    to_staff_id: int
-    note: str = ""

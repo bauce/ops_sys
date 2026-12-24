@@ -3,17 +3,20 @@
 启动：.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
 """
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from .auto_confirm import run_auto_confirm
-from .db import DATA_DIR, init_db
+from .db import DATA_DIR, get_db, init_db
+from .media import verify_media_sig
 from .production import cleanup_if_requested
+from .security import COOKIE_REPORTER, COOKIE_STAFF, sha256, valid_staff_by_token
 from .test_mode import is_test_mode
 from .test_seed import maybe_seed_test_data
 from .routers import assets, config, duty, materials, public, reports, rooms, staff_auth, staff_tickets
@@ -74,7 +77,59 @@ if (DIST_DIR / "assets").is_dir():
     app.mount("/assets", StaticFiles(directory=DIST_DIR / "assets"), name="assets")
 
 (DATA_DIR / "uploads").mkdir(parents=True, exist_ok=True)
-app.mount("/uploads", StaticFiles(directory=DATA_DIR / "uploads"), name="uploads")
+
+
+def _reporter_owns_media(conn, token: str, media_path: str) -> bool:
+    if not token:
+        return False
+    rep = conn.execute(
+        "SELECT id FROM reporters WHERE token_hash = ?", (sha256(token),)
+    ).fetchone()
+    if not rep:
+        return False
+    rows = conn.execute(
+        "SELECT photos, videos, solve_photos FROM tickets WHERE reporter_id = ?",
+        (rep["id"],),
+    ).fetchall()
+    for row in rows:
+        for col in ("photos", "videos", "solve_photos"):
+            raw = row[col]
+            if not raw:
+                continue
+            try:
+                items = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(items, list) and any(
+                str(u or "").strip().split("?", 1)[0] == media_path for u in items
+            ):
+                return True
+    return False
+
+
+@app.get("/uploads/{subpath:path}", include_in_schema=False)
+def serve_upload(
+    subpath: str,
+    request: Request,
+    sig: str = "",
+    conn=Depends(get_db),
+):
+    uploads_root = (DATA_DIR / "uploads").resolve()
+    target = (uploads_root / subpath).resolve()
+    if not subpath or not target.is_relative_to(uploads_root) or not target.is_file():
+        raise HTTPException(status_code=404, detail="文件不存在")
+    media_path = f"/uploads/{target.relative_to(uploads_root).as_posix()}"
+
+    staff_token = request.cookies.get(COOKIE_STAFF)
+    authorized = bool(staff_token and valid_staff_by_token(conn, staff_token))
+    if not authorized and sig:
+        authorized = verify_media_sig(conn, media_path, sig)
+    if not authorized:
+        reporter_token = request.cookies.get(COOKIE_REPORTER)
+        authorized = _reporter_owns_media(conn, reporter_token, media_path)
+    if not authorized:
+        raise HTTPException(status_code=403, detail="无权访问该附件")
+    return FileResponse(target, headers={"Cache-Control": "private, max-age=3600"})
 
 
 @app.get("/{full_path:path}", include_in_schema=False)

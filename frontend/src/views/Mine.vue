@@ -97,6 +97,7 @@
         :ticket="current"
         :show-actions="true"
         @confirm="openConfirm(current)"
+        @reject="rejectTicket(current)"
         @cancel="cancelTicket(current)"
       />
     </el-dialog>
@@ -261,6 +262,29 @@ async function doConfirm() {
     ElMessage.error(e.message)
   } finally {
     submitting.value = false
+  }
+}
+
+async function rejectTicket(item) {
+  let reason = ''
+  try {
+    const res = await ElMessageBox.prompt('请说明未修好或需要重新处理的原因', '退回重修', {
+      confirmButtonText: '确认退回',
+      cancelButtonText: '取消',
+      inputPlaceholder: '如：重启后问题再次出现',
+      inputValidator: (v) => (v && v.trim() ? true : '请填写退回原因'),
+    })
+    reason = res.value.trim()
+  } catch (e) {
+    return
+  }
+  try {
+    await api.rejectPublicTicket(item.code, reason, activePhone.value || '')
+    ElMessage.success('已退回运维人员重新处理')
+    detailVisible.value = false
+    await refresh()
+  } catch (e) {
+    ElMessage.error(e.message)
   }
 }
 

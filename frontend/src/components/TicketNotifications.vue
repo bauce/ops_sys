@@ -22,7 +22,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Bell } from '@element-plus/icons-vue'
 import { useRouter } from 'vue-router'
 import { api } from '../api'
@@ -30,19 +30,22 @@ import { auth } from '../store'
 import { can } from '../utils'
 
 const router = useRouter()
-const key = 'ops_notice_seen_' + auth.staff.id
-const seen = ref(Number(localStorage.getItem(key)) || 0)
+const staffId = computed(() => auth.staff?.id || null)
+const storageKey = computed(() => (staffId.value ? `ops_notice_seen_${staffId.value}` : ''))
+const seen = ref(0)
 const visible = ref(false)
 const loading = ref(false)
 const failed = ref(false)
 const items = ref([])
 const more = ref(false)
 const unread = computed(() => items.value[0]?.id > seen.value)
-const canView = computed(() => can(auth.staff, 'ticket.view'))
+const canView = computed(() =>
+  can(auth.staff, 'ticket.view') || can(auth.staff, 'ticket.dispatch') || can(auth.staff, 'ticket.handle')
+)
 let timer
 
 async function load(older = false) {
-  if (loading.value) return
+  if (loading.value || !staffId.value) return
   loading.value = true
   try {
     const result = await api.notifications(older ? items.value.at(-1)?.id : undefined)
@@ -60,17 +63,36 @@ function show() {
   load()
 }
 function markRead() {
+  if (!storageKey.value) return
   seen.value = items.value[0]?.id || 0
-  localStorage.setItem(key, String(seen.value))
+  localStorage.setItem(storageKey.value, String(seen.value))
 }
 function open(item) {
   visible.value = false
   router.push({ path: '/admin/tickets', query: { open: item.ticket_id, event: item.id, opened: Date.now() } })
 }
+watch(
+  staffId,
+  (id) => {
+    items.value = []
+    more.value = false
+    failed.value = false
+    if (!id) {
+      seen.value = 0
+      return
+    }
+    seen.value = Number(localStorage.getItem(`ops_notice_seen_${id}`)) || 0
+    load()
+  },
+  { immediate: false }
+)
 onMounted(() => {
-  load()
+  if (staffId.value) {
+    seen.value = Number(localStorage.getItem(storageKey.value)) || 0
+    load()
+  }
   timer = setInterval(() => {
-    if (!visible.value && !document.hidden) load()
+    if (staffId.value && !visible.value && !document.hidden) load()
   }, 30000)
 })
 onUnmounted(() => clearInterval(timer))

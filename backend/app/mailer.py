@@ -6,6 +6,7 @@ from email.message import EmailMessage
 from email.utils import formataddr
 from html import escape
 
+from .crypto import decrypt
 from .db import connect, get_setting, get_settings_by_prefix, now
 from .tickets_common import STATUS_TEXT
 
@@ -31,11 +32,13 @@ def get_config(conn=None) -> dict:
     conn = conn or connect()
     try:
         rows = get_settings_by_prefix(conn, ("smtp_", "mail_"))
+        cfg = dict(DEFAULTS)
+        cfg.update({k: v for k, v in rows.items() if k in DEFAULTS})
+        if cfg.get("smtp_password"):
+            cfg["smtp_password"] = decrypt(conn, cfg["smtp_password"])
     finally:
         if own:
             conn.close()
-    cfg = dict(DEFAULTS)
-    cfg.update({k: v for k, v in rows.items() if k in DEFAULTS})
     cfg["enabled"] = str(cfg.get("mail_enabled", "0")).lower() in ("1", "true", "yes")
     return cfg
 
@@ -177,38 +180,28 @@ def send_assigned(ticket_id: int) -> tuple:
     return send(staff["email"], subject, html, text)
 
 
-def send_transfer(ticket_id: int, to_staff_id: int, note: str = "") -> tuple:
-    """转派申请：通知接收人。"""
-    ticket, _ = _ticket_rows(ticket_id)
-    conn = connect()
-    try:
-        target = conn.execute(
-            "SELECT * FROM staff WHERE id = ?", (to_staff_id,)
-        ).fetchone()
-        requester = conn.execute(
-            "SELECT name FROM staff WHERE id = ?", (ticket["assignee_id"],)
-        ).fetchone() if ticket and ticket.get("assignee_id") else None
-    finally:
-        conn.close()
-    if not ticket or not target:
-        return False, "工单或接收人不存在"
-    if not target["email"]:
-        return False, "接收人未填写邮箱"
+def send_rejected(ticket_id: int, reason: str = "") -> tuple:
+    """验收退回重修：通知原处理人。"""
+    ticket, staff = _ticket_rows(ticket_id)
+    if not ticket or not staff:
+        return False, "工单或处理人不存在"
+    if not staff.get("email"):
+        return False, "处理人未填写邮箱"
     rows = [
         ("工单号", ticket["code"]),
         ("报障地点", ticket["location"]),
         ("故障设备", ticket["device"]),
-        ("期望上门", ticket["expect_time"] or "立即上门"),
-        ("转派发起人", requester["name"] if requester else "—"),
-        ("转派说明", note or "无"),
+        ("故障类型", ticket["final_fault_type"] or ticket["fault_type"]),
+        ("退回原因", reason or "请核查并重新处理"),
+        ("当前状态", STATUS_TEXT.get(ticket["status"], ticket["status"])),
     ]
     html = _layout(
-        "有一张工单转派给您",
-        f'{target["name"]}，请在系统中确认接收或拒绝',
+        "工单被退回重修",
+        f'{staff["name"]}，该工单尚未通过验收，请重新核查处理',
         rows,
         app_link(f"/admin/tickets?open={ticket_id}"),
-        ("前往待接收转派", app_link("/admin")),
+        ("查看我的工单", app_link("/admin/tickets?mine=1")),
     )
-    subject = f"【工单转派待接收】{ticket['code']} {ticket['location']}"
+    subject = f"【工单退回重修】{ticket['code']} {ticket['location']} {ticket['device']}"
     text = "\n".join(f"{k}：{v}" for k, v in rows)
-    return send(target["email"], subject, html, text)
+    return send(staff["email"], subject, html, text)

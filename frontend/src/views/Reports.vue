@@ -5,11 +5,12 @@
         <h2 class="page-title">运维报表</h2>
         <div class="page-sub">{{ period === 'week' ? '周报' : '月报' }} · {{ data.label || '加载中' }}</div>
       </div>
-      <div class="gap-8">
+      <div class="gap-8" style="flex-wrap: wrap">
         <el-radio-group v-model="period" @change="load">
-          <el-radio-button label="week">周报</el-radio-button>
-          <el-radio-button label="month">月报</el-radio-button>
+          <el-radio-button value="week">周报</el-radio-button>
+          <el-radio-button value="month">月报</el-radio-button>
         </el-radio-group>
+        <el-button :icon="ArrowLeft" @click="shiftPeriod(-1)">{{ period === 'week' ? '上周' : '上月' }}</el-button>
         <el-date-picker
           v-model="anchor"
           type="date"
@@ -18,8 +19,9 @@
           style="width: 150px"
           @change="load"
         />
+        <el-button :icon="ArrowRight" @click="shiftPeriod(1)">{{ period === 'week' ? '下周' : '下月' }}</el-button>
         <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
-        <el-button :icon="Download" @click="exportCsv">导出 CSV</el-button>
+        <el-button :icon="Download" @click="exportExcel">导出 Excel</el-button>
       </div>
     </div>
 
@@ -136,18 +138,41 @@
     </div>
 
     <div class="section-card">
-      <div class="card-title">物资领用统计</div>
+      <div class="card-title">
+        <span>物资领用统计</span>
+        <span class="muted" style="font-size: 13px; font-weight: 400">
+          库内估算费用：<b>¥{{ money(s.material_cost) }}</b>
+        </span>
+      </div>
       <el-table class="desktop-table" :data="data.materials" size="small">
-        <el-table-column prop="name" label="物资" min-width="160" />
+        <el-table-column label="物资" min-width="180">
+          <template #default="{ row }">
+            <span>{{ row.name }}</span>
+            <el-tag v-if="row.is_external" size="small" type="warning" effect="light" style="margin-left: 6px">库外</el-tag>
+          </template>
+        </el-table-column>
         <el-table-column label="领用数量 / 次数" width="130" align="center">
           <template #default="{ row }">{{ row.qty }} {{ row.unit }}</template>
         </el-table-column>
         <el-table-column prop="tickets" label="关联工单" width="110" align="center" />
+        <el-table-column label="估算费用" width="120" align="right">
+          <template #default="{ row }">
+            <span v-if="row.is_external" class="muted">—</span>
+            <span v-else>¥{{ money(row.cost) }}</span>
+          </template>
+        </el-table-column>
       </el-table>
       <div class="m-card-list">
-        <div v-for="r in data.materials" :key="r.name" class="m-data-card">
-          <div class="m-card-head"><span class="m-card-title" style="font-size: 14px">{{ r.name }}</span><span class="muted" style="font-size: 12px">{{ r.qty }} {{ r.unit }}</span></div>
+        <div v-for="(r, idx) in data.materials" :key="r.name + '-' + (r.is_external ? 'e' : 'i') + '-' + idx" class="m-data-card">
+          <div class="m-card-head">
+            <span class="m-card-title" style="font-size: 14px">
+              {{ r.name }}
+              <el-tag v-if="r.is_external" size="small" type="warning" effect="light" style="margin-left: 4px">库外</el-tag>
+            </span>
+            <span class="muted" style="font-size: 12px">{{ r.qty }} {{ r.unit }}</span>
+          </div>
           <div class="m-card-row"><span class="label">关联工单</span><span class="value">{{ r.tickets }} 单</span></div>
+          <div class="m-card-row"><span class="label">估算费用</span><span class="value">{{ r.is_external ? '—' : '¥' + money(r.cost) }}</span></div>
         </div>
       </div>
       <div v-if="!data.materials?.length" class="empty-hint">本期暂无物资领用</div>
@@ -158,8 +183,9 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Download, Refresh } from '@element-plus/icons-vue'
+import { ArrowLeft, ArrowRight, Download, Refresh } from '@element-plus/icons-vue'
 import { api } from '../api'
+import { money } from '../utils'
 
 const period = ref('week')
 const anchor = ref(localDate(new Date()))
@@ -205,30 +231,22 @@ async function load() {
   }
 }
 
-function exportCsv() {
-  const rows = [
-    ['运维报表', data.label],
-    ['指标', '数值'],
-    ['新增工单', s.value.created],
-    ['已完成', s.value.confirmed],
-    ['平均响应(小时)', s.value.avg_response_hours],
-    ['平均修复(小时)', s.value.avg_repair_hours],
-    ...(s.value.avg_rating == null ? [] : [['服务评分', s.value.avg_rating]]),
-    ['超时未受理', s.value.overdue_pending],
-    [],
-    ['工程师', '接单', '完成', '平均修复(小时)'],
-    ...(data.engineers || []).map((r) => [r.name, r.assigned, r.done, r.avg_hours]),
-    [],
-    ['物资', '领用数量', '关联工单'],
-    ...(data.materials || []).map((r) => [r.name, r.qty, r.tickets]),
-  ]
-  const csv = '\ufeff' + rows.map((r) => r.map((v) => `"${v ?? ''}"`).join(',')).join('\n')
-  const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }))
-  const a = document.createElement('a')
-  a.href = url
-  a.download = `运维${period.value === 'week' ? '周报' : '月报'}-${anchor.value}.csv`
-  a.click()
-  URL.revokeObjectURL(url)
+function shiftPeriod(step) {
+  const [y, m, d] = anchor.value.split('-').map(Number)
+  const dt = new Date(y, m - 1, d)
+  if (period.value === 'month') {
+    dt.setDate(1)
+    dt.setMonth(dt.getMonth() + step)
+  } else {
+    dt.setDate(dt.getDate() + step * 7)
+  }
+  anchor.value = localDate(dt)
+  load()
+}
+
+function exportExcel() {
+  const params = new URLSearchParams({ period: period.value, anchor: anchor.value })
+  window.location.assign('/api/staff/reports/export.xlsx?' + params)
 }
 
 onMounted(load)

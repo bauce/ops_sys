@@ -1,5 +1,6 @@
 """运维端工单接口：受理、派单、处理、完成、统计。"""
 import json
+import math
 import sqlite3
 from typing import Optional
 from urllib.parse import unquote
@@ -20,8 +21,9 @@ from ..media import (
     validate_media_url,
 )
 from .duty import today_duty
-from ..schemas import AcceptIn, ConfirmIn, FinishIn, ManualTicketIn, SelfTicketIn
+from ..schemas import AcceptIn, ConfirmIn, FinishIn, ManualTicketIn, RejectIn, SelfTicketIn
 from ..security import current_staff, has_perm, has_role, parse_roles, require_permissions
+from ..spreadsheet import export_sheet
 from ..tickets_common import (
     STATUS_TEXT,
     add_log,
@@ -49,23 +51,38 @@ def _check_can_handle(ticket, staff: dict) -> None:
         raise HTTPException(status_code=403, detail="该工单未指派给你，无法操作")
 
 
-@router.get("")
-def list_tickets(
-    status: str = "",
-    keyword: str = "",
-    assignee_id: Optional[int] = None,
-    mine: int = 0,
-    page: int = 1,
-    page_size: int = 20,
-    conn: sqlite3.Connection = Depends(get_db),
-    staff: dict = Depends(current_staff),
+def _ticket_filters(
+    status: str,
+    keyword: str,
+    assignee_id: Optional[int],
+    mine: int,
+    source: str,
+    fault_type: str,
+    date_from: str,
+    date_to: str,
+    staff: dict,
 ):
     where, params = ["1=1"], []
+    if not has_perm(staff, "ticket.view") and not has_perm(staff, "ticket.dispatch"):
+        where.append("(t.assignee_id = ? OR t.dispatcher_id = ?)")
+        params.extend([staff["id"], staff["id"]])
     if status:
         statuses = [s for s in status.split(",") if s in STATUS_TEXT]
         if statuses:
             where.append("t.status IN (%s)" % ",".join("?" * len(statuses)))
             params += statuses
+    if source in ("qr", "phone", "self"):
+        where.append("t.source = ?")
+        params.append(source)
+    if fault_type:
+        where.append("COALESCE(NULLIF(t.final_fault_type, ''), t.fault_type) = ?")
+        params.append(fault_type.strip())
+    if date_from:
+        where.append("substr(t.created_at, 1, 10) >= ?")
+        params.append(date_from.strip()[:10])
+    if date_to:
+        where.append("substr(t.created_at, 1, 10) <= ?")
+        params.append(date_to.strip()[:10])
     if keyword:
         kw = f"%{keyword.strip()}%"
         where.append(
@@ -79,6 +96,27 @@ def list_tickets(
     elif assignee_id:
         where.append("t.assignee_id = ?")
         params.append(assignee_id)
+    return where, params
+
+
+@router.get("")
+def list_tickets(
+    status: str = "",
+    keyword: str = "",
+    assignee_id: Optional[int] = None,
+    mine: int = 0,
+    source: str = "",
+    fault_type: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    page: int = 1,
+    page_size: int = 20,
+    conn: sqlite3.Connection = Depends(get_db),
+    staff: dict = Depends(require_permissions("ticket.view", "ticket.dispatch", "ticket.handle")),
+):
+    where, params = _ticket_filters(
+        status, keyword, assignee_id, mine, source, fault_type, date_from, date_to, staff
+    )
 
     total = conn.execute(
         "SELECT COUNT(*) FROM tickets t WHERE " + " AND ".join(where), params
@@ -110,6 +148,68 @@ def list_tickets(
             hide_confirmation(d)
         items.append(d)
     return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+
+@router.get("/export.xlsx")
+def export_tickets(
+    status: str = "",
+    keyword: str = "",
+    assignee_id: Optional[int] = None,
+    mine: int = 0,
+    source: str = "",
+    fault_type: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    conn: sqlite3.Connection = Depends(get_db),
+    staff: dict = Depends(require_permissions("ticket.view", "ticket.dispatch")),
+):
+    where, params = _ticket_filters(
+        status, keyword, assignee_id, mine, source, fault_type, date_from, date_to, staff
+    )
+    source_labels = {"qr": "扫码报障", "phone": "电话代录", "self": "自主报障"}
+    sql = (
+        """SELECT t.*, COALESCE(a.name, t.archived_assignee) AS assignee_name,
+                  COALESCE(d.name, t.archived_dispatcher) AS dispatcher_name
+           FROM tickets t
+           LEFT JOIN staff a ON a.id = t.assignee_id
+           LEFT JOIN staff d ON d.id = t.dispatcher_id
+           WHERE """
+        + " AND ".join(where)
+        + " ORDER BY t.id DESC LIMIT 2000"
+    )
+    rows = conn.execute(sql, params).fetchall()
+    show_confirm = has_perm(staff, "ticket.confirm_result")
+    columns = {
+        "工单号": "code",
+        "来源": "source_text",
+        "状态": "status_text",
+        "报障地点": "location",
+        "故障设备": "device",
+        "原报故障类型": "fault_type",
+        "最终故障类型": "final_fault_type",
+        "报障人": "contact_name",
+        "联系电话": "contact_phone",
+        "期望上门": "expect_time",
+        "受理人": "dispatcher_name",
+        "处理人": "assignee_name",
+        "故障原因": "fault_cause",
+        "处理说明": "solve_note",
+        "提交时间": "created_at",
+        "受理时间": "accepted_at",
+        "完成时间": "finished_at",
+    }
+    if show_confirm:
+        columns["确认时间"] = "confirm_at"
+        columns["满意度评分"] = "rating"
+        columns["评价说明"] = "confirm_comment"
+    out = []
+    for r in rows:
+        item = dict(r)
+        item["source_text"] = source_labels.get(item.get("source") or "qr", item.get("source") or "")
+        item["status_text"] = STATUS_TEXT.get(item["status"], item["status"])
+        item["final_fault_type"] = item.get("final_fault_type") or item.get("fault_type") or ""
+        out.append(item)
+    return export_sheet("工单台账", columns, out)
 
 
 @router.get("/stats/overview")
@@ -415,7 +515,7 @@ def create_self(
 @router.get("/board")
 def board_data(
     conn: sqlite3.Connection = Depends(get_db),
-    staff: dict = Depends(current_staff),
+    staff: dict = Depends(require_permissions("ticket.dispatch", "ticket.view")),
 ):
     """报障大屏数据：待受理、超时预警、今日统计与今日值班。"""
     settings = get_settings_by_prefix(conn, ("sla_",))
@@ -489,13 +589,25 @@ def board_data(
     ).fetchone()[0]
     duty_items, _ = today_duty(conn)
     overdue_map = {t["id"]: t.get("overdue_reason") for t in overdue}
-    all_rows = conn.execute(
+    open_rows = conn.execute(
         """SELECT t.id, t.code, t.status, t.location, t.device, t.fault_type,
                   t.contact_name, t.contact_phone, t.expect_time, t.created_at,
                   COALESCE(a.name, t.archived_assignee) AS assignee_name
            FROM tickets t LEFT JOIN staff a ON a.id = t.assignee_id
-           ORDER BY t.id DESC LIMIT 200"""
+           WHERE t.status IN ('pending', 'accepted', 'processing', 'pending_confirm')
+           ORDER BY t.id DESC"""
     ).fetchall()
+    closed_limit = max(100, 200 - len(open_rows))
+    closed_rows = conn.execute(
+        """SELECT t.id, t.code, t.status, t.location, t.device, t.fault_type,
+                  t.contact_name, t.contact_phone, t.expect_time, t.created_at,
+                  COALESCE(a.name, t.archived_assignee) AS assignee_name
+           FROM tickets t LEFT JOIN staff a ON a.id = t.assignee_id
+           WHERE t.status IN ('confirmed', 'cancelled')
+           ORDER BY t.id DESC LIMIT ?""",
+        (closed_limit,),
+    ).fetchall()
+    all_rows = sorted(list(open_rows) + list(closed_rows), key=lambda x: x["id"], reverse=True)
     tickets = []
     for r in all_rows:
         d = dict(r)
@@ -559,6 +671,15 @@ def detail(
     data = ticket_detail(conn, ticket_id)
     if not data:
         raise HTTPException(status_code=404, detail="工单不存在")
+    if not (
+        has_perm(staff, "ticket.view")
+        or has_perm(staff, "ticket.dispatch")
+        or (
+            has_perm(staff, "ticket.handle")
+            and (data.get("assignee_id") == staff["id"] or data.get("dispatcher_id") == staff["id"])
+        )
+    ):
+        raise HTTPException(status_code=403, detail="没有查看该工单的权限")
     if not has_perm(staff, "ticket.confirm_result"):
         hide_confirmation(data)
     return data
@@ -669,20 +790,26 @@ def finish(
     # 汇总同物资领用总量校验库存，避免多行同物资扣成负库存
     qty_by_mat = {}
     for use in payload.materials:
-        if use.qty <= 0:
-            raise HTTPException(status_code=400, detail="物资数量必须大于 0")
+        if not math.isfinite(use.qty) or use.qty <= 0:
+            raise HTTPException(status_code=400, detail="物资数量必须为大于 0 的有限数字")
         qty_by_mat[use.material_id] = qty_by_mat.get(use.material_id, 0) + float(use.qty)
+    mat_meta = {}
     for mat_id, total_qty in qty_by_mat.items():
         mat = conn.execute(
             "SELECT * FROM materials WHERE id = ? AND active = 1", (mat_id,)
         ).fetchone()
         if not mat:
             raise HTTPException(status_code=400, detail="物资不存在或已停用")
+        if mat["measure_mode"] == "usage" and not all(
+            float(u.qty).is_integer() for u in payload.materials if u.material_id == mat_id
+        ):
+            raise HTTPException(status_code=400, detail=f"物资「{mat['name']}」按次数计量，数量须为整数")
         if mat["stock"] < total_qty:
             raise HTTPException(
                 status_code=400,
                 detail=f"物资「{mat['name']}」库存不足（现有 {mat['stock']}{mat['unit']}）",
             )
+        mat_meta[mat_id] = mat
 
     solve_photo_urls = []
     for item in (payload.solve_photos or [])[:MAX_SELF_PHOTOS]:
@@ -697,76 +824,102 @@ def finish(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
-    extra_mats = []
+    try:
+        existing_extra = json.loads(t["extra_materials"] or "[]")
+        if not isinstance(existing_extra, list):
+            existing_extra = []
+    except (TypeError, ValueError):
+        existing_extra = []
+
+    new_extra_mats = []
     for ex in (payload.extra_materials or []):
         name = (ex.name or "").strip()
         if not name:
             continue
-        if ex.qty <= 0:
+        if not math.isfinite(ex.qty) or ex.qty <= 0:
             raise HTTPException(status_code=400, detail=f"库外物资「{name}」数量必须大于 0")
-        extra_mats.append({
+        new_extra_mats.append({
             "material_name": name[:80],
             "spec": (ex.spec or "").strip()[:80],
             "unit": (ex.unit or "").strip()[:20] or "个",
             "qty": float(ex.qty),
             "is_external": True,
         })
+    merged_extra_mats = existing_extra + new_extra_mats
 
     ts = now()
-    for use in payload.materials:
-        mat = conn.execute(
-            "SELECT * FROM materials WHERE id = ?", (use.material_id,)
-        ).fetchone()
-        before = mat["stock"]
-        after = before - use.qty
-        conn.execute(
-            "UPDATE materials SET stock = ?, updated_at = ? WHERE id = ?",
-            (after, ts, mat["id"]),
-        )
-        conn.execute(
-            "INSERT INTO stock_logs(material_id, kind, qty, before_stock, after_stock,"
-            " ticket_id, operator, note, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-            (
-                mat["id"], "out", use.qty, before, after, ticket_id,
-                staff["name"], f"工单 {t['code']} 维修领用", ts,
-            ),
-        )
-        conn.execute(
-            "INSERT INTO ticket_materials(ticket_id, material_id, material_name, spec,"
-            " unit, qty, created_at) VALUES(?,?,?,?,?,?,?)",
-            (
-                ticket_id, mat["id"], mat["name"], mat["spec"], mat["unit"], use.qty, ts,
-            ),
-        )
-
     final_fault_type = (payload.final_fault_type or "").strip()[:50]
-    conn.execute(
-        "UPDATE tickets SET status='pending_confirm', final_fault_type=?, fault_cause=?, solve_note=?,"
-        " solve_photos=?, extra_materials=?, finished_at=?, updated_at=?,"
-        " assignee_id=COALESCE(assignee_id, ?) WHERE id=?",
-        (
-            final_fault_type,
-            payload.fault_cause.strip(),
-            payload.solve_note.strip(),
-            json.dumps(solve_photo_urls, ensure_ascii=False),
-            json.dumps(extra_mats, ensure_ascii=False),
-            ts, ts, staff["id"], ticket_id,
-        ),
-    )
-    used_parts = [
-        f"{m['material_name']}×{m['qty']}" for m in conn.execute(
-            "SELECT material_name, qty FROM ticket_materials WHERE ticket_id=?", (ticket_id,)
+    try:
+        # 乐观锁：先原子切换工单状态，防止并发重复提交和重复扣库存
+        res = conn.execute(
+            "UPDATE tickets SET status='pending_confirm', final_fault_type=?, fault_cause=?, solve_note=?,"
+            " solve_photos=?, extra_materials=?, finished_at=?, updated_at=?,"
+            " assignee_id=COALESCE(assignee_id, ?) WHERE id=? AND status IN ('accepted','processing')",
+            (
+                final_fault_type,
+                payload.fault_cause.strip(),
+                payload.solve_note.strip(),
+                json.dumps(solve_photo_urls, ensure_ascii=False),
+                json.dumps(merged_extra_mats, ensure_ascii=False),
+                ts, ts, staff["id"], ticket_id,
+            ),
         )
-    ]
-    used_parts += [f"{m['material_name']}×{m['qty']}（库外）" for m in extra_mats]
-    used = "、".join(used_parts)
-    log_parts = [payload.solve_note.strip()]
-    if final_fault_type and final_fault_type != t["fault_type"]:
-        log_parts.append(f"最终故障类型：{final_fault_type}")
-    if used:
-        log_parts.append(f"领用物资：{used}")
-    add_log(conn, ticket_id, staff_actor(staff), "提交处理结果", "；".join(log_parts))
-    conn.commit()
+        if res.rowcount != 1:
+            conn.rollback()
+            raise HTTPException(status_code=409, detail="工单状态已变更，请刷新")
+
+        for use in payload.materials:
+            mat = mat_meta[use.material_id]
+            upd = conn.execute(
+                "UPDATE materials SET stock = stock - ?, updated_at = ?"
+                " WHERE id = ? AND active = 1 AND stock >= ?",
+                (use.qty, ts, mat["id"], use.qty),
+            )
+            if upd.rowcount != 1:
+                conn.rollback()
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"物资「{mat['name']}」库存不足",
+                )
+            after = conn.execute(
+                "SELECT stock FROM materials WHERE id = ?", (mat["id"],)
+            ).fetchone()["stock"]
+            before = round(float(after) + float(use.qty), 6)
+            conn.execute(
+                "INSERT INTO stock_logs(material_id, kind, qty, before_stock, after_stock,"
+                " ticket_id, operator, note, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    mat["id"], "out", use.qty, before, after, ticket_id,
+                    staff["name"], f"工单 {t['code']} 维修领用", ts,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO ticket_materials(ticket_id, material_id, material_name, spec,"
+                " unit, qty, created_at) VALUES(?,?,?,?,?,?,?)",
+                (
+                    ticket_id, mat["id"], mat["name"], mat["spec"], mat["unit"], use.qty, ts,
+                ),
+            )
+
+        used_parts = [
+            f"{m['material_name']}×{m['qty']}" for m in conn.execute(
+                "SELECT material_name, qty FROM ticket_materials WHERE ticket_id=?", (ticket_id,)
+            )
+        ]
+        used_parts += [f"{m['material_name']}×{m['qty']}（库外）" for m in new_extra_mats]
+        used = "、".join(used_parts)
+        log_parts = [payload.solve_note.strip()]
+        if final_fault_type and final_fault_type != t["fault_type"]:
+            log_parts.append(f"最终故障类型：{final_fault_type}")
+        if used:
+            log_parts.append(f"领用物资：{used}")
+        add_log(conn, ticket_id, staff_actor(staff), "提交处理结果", "；".join(log_parts))
+        conn.commit()
+    except HTTPException:
+        raise
+    except Exception:
+        conn.rollback()
+        raise
     return {"ok": True, "status": "pending_confirm", "status_text": "待确认"}
 
 
@@ -810,6 +963,40 @@ def confirm_staff_ticket(
     return {"ok": True, "status": "confirmed", "status_text": "已完成"}
 
 
+@router.post("/{ticket_id}/reject")
+def reject(
+    ticket_id: int,
+    payload: RejectIn,
+    background: BackgroundTasks,
+    conn: sqlite3.Connection = Depends(get_db),
+    staff: dict = Depends(current_staff),
+):
+    t = _get_ticket(conn, ticket_id)
+    source = t["source"] or "qr"
+    can_reject = has_perm(staff, "ticket.dispatch") or (
+        source in ("self", "phone") and has_perm(staff, f"ticket.{source}_confirm")
+    )
+    if not can_reject:
+        raise HTTPException(status_code=403, detail="无权退回该工单")
+    if t["status"] != "pending_confirm":
+        raise HTTPException(status_code=400, detail="仅待确认工单可退回重修")
+    reason = payload.reason.strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="请填写退回原因")
+    ts = now()
+    result = conn.execute(
+        "UPDATE tickets SET status='processing', finished_at=NULL, updated_at=?"
+        " WHERE id=? AND status='pending_confirm'",
+        (ts, ticket_id),
+    )
+    if result.rowcount != 1:
+        raise HTTPException(status_code=409, detail="工单状态已变更，请刷新")
+    add_log(conn, ticket_id, staff_actor(staff), "验收退回重修", reason)
+    conn.commit()
+    background.add_task(mailer.send_rejected, ticket_id, reason)
+    return {"ok": True, "status": "processing", "status_text": "处理中"}
+
+
 @router.post("/{ticket_id}/close")
 def close(
     ticket_id: int,
@@ -823,13 +1010,50 @@ def close(
     reason = (payload.get("reason") or "").strip()
     if not reason:
         raise HTTPException(status_code=400, detail="请填写关闭原因")
+    old_note = (t["solve_note"] or "").strip()
+    new_note = f"{old_note}\n关闭原因：{reason}" if old_note else reason
     ts = now()
     result = conn.execute(
         "UPDATE tickets SET status='cancelled', solve_note=?, updated_at=? WHERE id=? AND status=?",
-        (reason, ts, ticket_id, t["status"]),
+        (new_note, ts, ticket_id, t["status"]),
     )
     if result.rowcount != 1:
+        conn.rollback()
         raise HTTPException(409, "工单状态已变更，请刷新")
-    add_log(conn, ticket_id, staff_actor(staff), "关闭工单", reason)
+
+    # 退回该工单已领用的库内物资并记录退库流水
+    used_rows = conn.execute(
+        "SELECT * FROM ticket_materials WHERE ticket_id = ?", (ticket_id,)
+    ).fetchall()
+    refunded = []
+    for tm in used_rows:
+        mat = conn.execute(
+            "SELECT id, stock, name, unit FROM materials WHERE id = ?", (tm["material_id"],)
+        ).fetchone()
+        if mat:
+            conn.execute(
+                "UPDATE materials SET stock = stock + ?, updated_at = ? WHERE id = ?",
+                (tm["qty"], ts, mat["id"]),
+            )
+            after = conn.execute(
+                "SELECT stock FROM materials WHERE id = ?", (mat["id"],)
+            ).fetchone()["stock"]
+            before = round(float(after) - float(tm["qty"]), 6)
+            conn.execute(
+                "INSERT INTO stock_logs(material_id, kind, qty, before_stock, after_stock,"
+                " ticket_id, operator, note, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    mat["id"], "in", tm["qty"], before, after, ticket_id,
+                    staff["name"], f"工单 {t['code']} 关闭退库", ts,
+                ),
+            )
+            refunded.append(f"{tm['material_name']}×{tm['qty']}")
+    if used_rows:
+        conn.execute("DELETE FROM ticket_materials WHERE ticket_id = ?", (ticket_id,))
+
+    log_note = reason
+    if refunded:
+        log_note += f"；已退库物资：{'、'.join(refunded)}"
+    add_log(conn, ticket_id, staff_actor(staff), "关闭工单", log_note)
     conn.commit()
-    return {"ok": True}
+    return {"ok": True, "refunded": refunded}

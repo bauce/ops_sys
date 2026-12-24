@@ -5,18 +5,21 @@
         <h2 class="page-title">工单管理</h2>
         <div class="page-sub">受理、派单、上门处理与结果登记</div>
       </div>
-      <div class="gap-8">
+      <div class="gap-8" style="flex-wrap: wrap">
         <el-input
           v-model="keyword"
           placeholder="搜索单号 / 设备 / 地点 / 报障人"
           :prefix-icon="Search"
           clearable
-          style="width: 260px"
+          style="width: 240px"
           @keyup.enter="reload"
           @clear="reload"
         />
         <el-checkbox v-model="onlyMine" @change="reload">只看我的</el-checkbox>
         <el-button :icon="Refresh" @click="reload">刷新</el-button>
+        <el-button type="primary" plain :icon="EditPen" @click="createDialogs?.openSelf()">自主报障</el-button>
+        <el-button v-if="canDispatch" :icon="Phone" @click="createDialogs?.openManual()">电话报障</el-button>
+        <el-button v-if="canExport" :icon="Download" @click="exportTickets">导出 Excel</el-button>
       </div>
     </div>
 
@@ -29,6 +32,30 @@
         <el-tab-pane label="已完成" name="confirmed" />
         <el-tab-pane label="已取消" name="cancelled" />
       </el-tabs>
+
+      <div class="ticket-filters">
+        <el-select v-model="filterSource" placeholder="全部来源" clearable style="width: 120px" @change="reload">
+          <el-option label="扫码报障" value="qr" />
+          <el-option label="电话代录" value="phone" />
+          <el-option label="自主报障" value="self" />
+        </el-select>
+        <el-select v-model="filterAssignee" placeholder="全部处理人" clearable filterable style="width: 140px" @change="reload">
+          <el-option v-for="u in engineers" :key="u.id" :label="u.name" :value="u.id" />
+        </el-select>
+        <el-select v-model="filterFaultType" placeholder="全部故障类型" clearable filterable style="width: 160px" @change="reload">
+          <el-option v-for="t in faultTypes" :key="t" :label="t" :value="t" />
+        </el-select>
+        <el-date-picker
+          v-model="dateRange"
+          type="daterange"
+          value-format="YYYY-MM-DD"
+          range-separator="至"
+          start-placeholder="开始日期"
+          end-placeholder="结束日期"
+          style="width: 250px"
+          @change="reload"
+        />
+      </div>
 
       <el-table class="desktop-ticket-table" :data="items" v-loading="loading" @row-click="openTicket" style="cursor: pointer">
         <el-table-column prop="code" label="单号" width="150">
@@ -344,14 +371,19 @@
           <template v-else-if="detail.status === 'pending_confirm'">
             <template v-if="['self', 'phone'].includes(detail.source)">
               <el-button v-if="canConfirm(detail)" type="primary" @click="openStaffConfirm(detail)">确认完成</el-button>
-              <span v-else class="muted" style="font-size: 13px">
+              <el-button v-if="canReject(detail)" type="warning" plain @click="doReject(detail)">退回重修</el-button>
+              <span v-else-if="!canConfirm(detail)" class="muted" style="font-size: 13px">
                 等待具备{{ detail.source === 'phone' ? '电话' : '自主' }}报障确认权限的人员验收
               </span>
               <el-button v-if="canDispatch" type="danger" plain @click="closeVisible = true">关闭工单</el-button>
             </template>
-            <div v-else class="muted" style="font-size: 13px">
-              ⏳ 已提交处理结果，等待报障人确认
-            </div>
+            <template v-else>
+              <div class="muted" style="font-size: 13px">
+                ⏳ 已提交处理结果，等待报障人确认
+              </div>
+              <el-button v-if="canReject(detail)" type="warning" plain @click="doReject(detail)">退回重修</el-button>
+              <el-button v-if="canDispatch" type="danger" plain @click="closeVisible = true">关闭工单</el-button>
+            </template>
           </template>
         </div>
       </div>
@@ -445,6 +477,9 @@
           <div class="mat-box-head">
             <span class="mat-box-title">物资使用情况</span>
             <el-checkbox v-model="noMaterial">本次维修未使用物资</el-checkbox>
+          </div>
+          <div v-if="detail?.materials?.length" class="muted" style="font-size: 12px; margin-bottom: 8px">
+            已登记领用物资会保留，如需补充请继续添加。
           </div>
 
           <template v-if="!noMaterial">
@@ -563,6 +598,8 @@
         <el-button type="danger" :loading="submitting" @click="doClose">确认关闭</el-button>
       </template>
     </el-dialog>
+
+    <ticket-create-dialogs ref="createDialogs" @created="reload" />
   </div>
 </template>
 
@@ -570,13 +607,15 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Close, Delete, Plus, Refresh, Search } from '@element-plus/icons-vue'
+import { Close, Delete, Download, EditPen, Phone, Plus, Refresh, Search } from '@element-plus/icons-vue'
 import { api } from '../api'
 import { auth } from '../store'
 import { can, canDispatch as canDispatchRole, fmtTime, statusMeta } from '../utils'
 import SignPad from '../components/SignPad.vue'
+import TicketCreateDialogs from '../components/TicketCreateDialogs.vue'
 
 const route = useRoute()
+const createDialogs = ref(null)
 const items = ref([])
 const total = ref(0)
 const page = ref(1)
@@ -585,6 +624,10 @@ const loading = ref(false)
 const keyword = ref('')
 const activeStatus = ref('all')
 const onlyMine = ref(false)
+const filterSource = ref('')
+const filterAssignee = ref(null)
+const filterFaultType = ref('')
+const dateRange = ref(null)
 
 const drawerVisible = ref(false)
 const detail = ref(null)
@@ -622,8 +665,12 @@ const confirmKey = ref(0)
 const submitting = ref(false)
 
 const canDispatch = computed(() => canDispatchRole(auth.staff))
+const canExport = computed(() => can(auth.staff, 'ticket.view') || canDispatchRole(auth.staff))
 function canConfirm(ticket) {
   return ['self', 'phone'].includes(ticket.source) && can(auth.staff, `ticket.${ticket.source}_confirm`)
+}
+function canReject(ticket) {
+  return canDispatch.value || canConfirm(ticket)
 }
 const canHandle = computed(() => {
   if (!detail.value || !auth.staff) return false
@@ -656,13 +703,24 @@ async function loadOptions() {
   }
 }
 
+function currentFilterParams() {
+  return {
+    status: activeStatus.value === 'all' ? '' : activeStatus.value,
+    keyword: keyword.value,
+    mine: onlyMine.value ? 1 : 0,
+    source: filterSource.value || '',
+    assignee_id: filterAssignee.value || '',
+    fault_type: filterFaultType.value || '',
+    date_from: dateRange.value?.[0] || '',
+    date_to: dateRange.value?.[1] || '',
+  }
+}
+
 async function loadList() {
   loading.value = true
   try {
     const res = await api.tickets({
-      status: activeStatus.value === 'all' ? '' : activeStatus.value,
-      keyword: keyword.value,
-      mine: onlyMine.value ? 1 : 0,
+      ...currentFilterParams(),
       page: page.value,
       page_size: pageSize,
     })
@@ -673,6 +731,14 @@ async function loadList() {
   } finally {
     loading.value = false
   }
+}
+
+function exportTickets() {
+  const params = new URLSearchParams()
+  Object.entries(currentFilterParams()).forEach(([k, v]) => {
+    if (v !== '' && v !== null && v !== undefined) params.append(k, v)
+  })
+  window.location.assign('/api/staff/tickets/export.xlsx?' + params)
 }
 
 function reload() {
@@ -739,8 +805,8 @@ function openFinish() {
   if (!materialOptions.value.length || !faultTypes.value.length) loadOptions()
   finishForm.final_fault_type = detail.value.final_fault_type || detail.value.fault_type || ''
   finishForm.fault_cause = detail.value.fault_cause || ''
-  finishForm.solve_note = ''
-  finishForm.solve_photos = []
+  finishForm.solve_note = detail.value.solve_note || ''
+  finishForm.solve_photos = Array.isArray(detail.value.solve_photos) ? [...detail.value.solve_photos] : []
   finishForm.materials = []
   finishForm.extra_materials = []
   noMaterial.value = false
@@ -890,6 +956,31 @@ async function doStaffConfirm() {
   }
 }
 
+async function doReject(target) {
+  let reason = ''
+  try {
+    const res = await ElMessageBox.prompt('请填写退回重修原因，工单将退回处理中并通知处理人', '退回重修', {
+      confirmButtonText: '确认退回',
+      cancelButtonText: '取消',
+      inputPlaceholder: '如：故障现象复现，请继续排查',
+      inputValidator: (v) => (v && v.trim() ? true : '请填写退回原因'),
+    })
+    reason = res.value.trim()
+  } catch (e) {
+    return
+  }
+  submitting.value = true
+  try {
+    await api.rejectTicket(target.id, reason)
+    ElMessage.success('已退回处理中')
+    await Promise.all([refreshDetail(), loadList()])
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    submitting.value = false
+  }
+}
+
 async function doClose() {
   if (!closeReason.value.trim()) {
     ElMessage.warning('请填写关闭原因')
@@ -897,11 +988,11 @@ async function doClose() {
   }
   submitting.value = true
   try {
-    await api.closeTicket(detail.value.id, closeReason.value)
-    ElMessage.success('工单已关闭')
+    const res = await api.closeTicket(detail.value.id, closeReason.value)
+    ElMessage.success(res.refunded?.length ? `工单已关闭，已退库：${res.refunded.join('、')}` : '工单已关闭')
     closeVisible.value = false
     closeReason.value = ''
-    await Promise.all([refreshDetail(), loadList()])
+    await Promise.all([refreshDetail(), loadList(), loadOptions()])
   } catch (e) {
     ElMessage.error(e.message)
   } finally {
@@ -911,6 +1002,13 @@ async function doClose() {
 </script>
 
 <style scoped>
+.ticket-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 12px;
+}
 .m-detail-close {
   display: none;
 }

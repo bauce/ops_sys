@@ -69,8 +69,9 @@ def _archive_tickets(conn, keep):
              row["assignee"], row["dispatcher"], row["assignee_id"], row["id"]),
         )
     conn.execute(
-        "INSERT INTO archived_ticket_materials(ticket_id,material_name,spec,unit,qty,created_at) "
-        "SELECT ticket_id,material_name,spec,unit,qty,created_at FROM ticket_materials"
+        "INSERT INTO archived_ticket_materials(ticket_id,material_name,spec,unit,qty,unit_price,created_at) "
+        "SELECT tm.ticket_id,tm.material_name,tm.spec,tm.unit,tm.qty,COALESCE(m.unit_price,0),tm.created_at "
+        "FROM ticket_materials tm LEFT JOIN materials m ON m.id=tm.material_id"
     )
     conn.execute("DELETE FROM ticket_materials")
     transfers = conn.execute(

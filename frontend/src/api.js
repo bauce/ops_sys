@@ -50,6 +50,8 @@ export const api = {
   lookup: (phone) => req('/api/public/lookup', { params: { phone } }),
   confirmTicket: (code, data, phone) =>
     req(`/api/public/ticket/${encodeURIComponent(code)}/confirm`, { method: 'POST', body: data, params: { phone } }),
+  rejectPublicTicket: (code, reason, phone) =>
+    req(`/api/public/ticket/${encodeURIComponent(code)}/reject`, { method: 'POST', body: { reason }, params: { phone } }),
   cancelTicket: (code, phone) => req(`/api/public/ticket/${encodeURIComponent(code)}/cancel`, { method: 'POST', params: { phone } }),
 
   // ---------- 运维人员 ----------
@@ -57,6 +59,8 @@ export const api = {
   loginOptions: () => req('/api/staff/login-options'),
   logout: () => req('/api/staff/logout', { method: 'POST' }),
   me: () => req('/api/staff/me'),
+  changePassword: (old_password, new_password) =>
+    req('/api/staff/me/password', { method: 'POST', body: { old_password, new_password } }),
   users: () => req('/api/staff/users'),
   createUser: (data) => req('/api/staff/users', { method: 'POST', body: data }),
   customRoles: () => req('/api/staff/custom-roles'),
@@ -84,6 +88,7 @@ export const api = {
   startTicket: (id) => req(`/api/staff/tickets/${id}/start`, { method: 'POST', body: {} }),
   finishTicket: (id, data) => req(`/api/staff/tickets/${id}/finish`, { method: 'POST', body: data }),
   confirmStaffTicket: (id, data) => req(`/api/staff/tickets/${id}/confirm`, { method: 'POST', body: data }),
+  rejectTicket: (id, reason) => req(`/api/staff/tickets/${id}/reject`, { method: 'POST', body: { reason } }),
   closeTicket: (id, reason) => req(`/api/staff/tickets/${id}/close`, { method: 'POST', body: { reason } }),
   overview: () => req('/api/staff/tickets/stats/overview'),
   reportSummary: (period, anchor) => req('/api/staff/reports/summary', { params: { period, anchor } }),
@@ -136,6 +141,7 @@ export const api = {
   deleteMaterial: (id) => req(`/api/staff/materials/${id}`, { method: 'DELETE' }),
   inbound: (id, data) => req(`/api/staff/materials/${id}/inbound`, { method: 'POST', body: data }),
   outbound: (id, data) => req(`/api/staff/materials/${id}/outbound`, { method: 'POST', body: data }),
+  adjustMaterial: (id, data) => req(`/api/staff/materials/${id}/adjust`, { method: 'POST', body: data }),
   stockLogs: (params) => req('/api/staff/stock-logs', { params }),
 
   // ---------- 设备台账 ----------

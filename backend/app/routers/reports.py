@@ -1,11 +1,18 @@
 """运维周报 / 月报统计。"""
+import json
 import sqlite3
 from datetime import date, datetime, timedelta
+from io import BytesIO
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
+from openpyxl import Workbook
+from openpyxl.cell import WriteOnlyCell
+from openpyxl.utils import get_column_letter
 
-from ..db import get_db
+from ..db import get_db, get_setting
 from ..security import has_perm, require_permissions
+from ..tickets_common import STATUS_TEXT
 
 router = APIRouter(prefix="/api/staff/reports", tags=["reports"])
 
@@ -136,35 +143,101 @@ def summary(
         )
     ]
 
-    materials = [
-        {"name": r["material_name"], "unit": r["unit"] or "", "qty": r["qty"], "tickets": r["tickets"]}
+    stock_mats = [
+        {
+            "name": r["material_name"],
+            "unit": r["unit"] or "",
+            "qty": r["qty"],
+            "tickets": r["tickets"],
+            "cost": round(float(r["cost"] or 0), 2),
+            "is_external": False,
+        }
         for r in conn.execute(
-            """SELECT tm.material_name, tm.unit, SUM(tm.qty) qty, COUNT(DISTINCT tm.ticket_id) tickets
-               FROM (SELECT ticket_id, material_name, unit, qty FROM ticket_materials
-                     UNION ALL SELECT ticket_id, material_name, unit, qty FROM archived_ticket_materials) tm
+            """SELECT tm.material_name, tm.unit, SUM(tm.qty) qty, COUNT(DISTINCT tm.ticket_id) tickets,
+                      SUM(tm.qty * COALESCE(m.unit_price, tm.archived_unit_price, 0)) cost
+               FROM (SELECT ticket_id, material_id, material_name, unit, qty, NULL AS archived_unit_price FROM ticket_materials
+                     UNION ALL SELECT ticket_id, NULL AS material_id, material_name, unit, qty, unit_price AS archived_unit_price FROM archived_ticket_materials) tm
                JOIN tickets t ON t.id = tm.ticket_id
+               LEFT JOIN materials m ON m.id = tm.material_id
                WHERE t.status='confirmed' AND substr(t.confirm_at,1,10) BETWEEN ? AND ?
-               GROUP BY tm.material_name, tm.unit ORDER BY qty DESC LIMIT 8""",
+               GROUP BY tm.material_name, tm.unit ORDER BY qty DESC LIMIT 20""",
             (s, e),
         )
     ]
+    material_cost = round(sum(item["cost"] for item in stock_mats), 2)
 
-    # 每日趋势
+    # 汇总库外物资使用情况
+    ext_map = {}
+    ext_rows = conn.execute(
+        "SELECT id, extra_materials FROM tickets"
+        " WHERE status='confirmed' AND substr(confirm_at,1,10) BETWEEN ? AND ?"
+        " AND extra_materials IS NOT NULL AND extra_materials != '' AND extra_materials != '[]'",
+        (s, e),
+    ).fetchall()
+    for er in ext_rows:
+        try:
+            items = json.loads(er["extra_materials"] or "[]")
+            if not isinstance(items, list):
+                continue
+        except (TypeError, ValueError):
+            continue
+        seen_for_ticket = set()
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            name = str(it.get("material_name") or it.get("name") or "").strip()
+            if not name:
+                continue
+            unit = str(it.get("unit") or "个").strip()
+            try:
+                qty = float(it.get("qty") or 0)
+            except (TypeError, ValueError):
+                qty = 0
+            key = (name, unit)
+            bucket = ext_map.setdefault(
+                key, {"name": name, "unit": unit, "qty": 0.0, "tickets": 0, "cost": 0.0, "is_external": True}
+            )
+            bucket["qty"] = round(bucket["qty"] + qty, 4)
+            if key not in seen_for_ticket:
+                seen_for_ticket.add(key)
+                bucket["tickets"] += 1
+    extra_materials = sorted(ext_map.values(), key=lambda x: x["qty"], reverse=True)
+    materials = stock_mats[:8] + extra_materials[:8]
+
+    # 每日趋势（合并为 2 次聚合查询）
+    created_by_day = {
+        r["d"]: r["c"]
+        for r in conn.execute(
+            "SELECT substr(created_at,1,10) AS d, COUNT(*) AS c FROM tickets"
+            " WHERE substr(created_at,1,10) BETWEEN ? AND ? GROUP BY substr(created_at,1,10)",
+            (s, e),
+        )
+    }
+    done_by_day = {
+        r["d"]: r["c"]
+        for r in conn.execute(
+            "SELECT substr(confirm_at,1,10) AS d, COUNT(*) AS c FROM tickets"
+            " WHERE status='confirmed' AND substr(confirm_at,1,10) BETWEEN ? AND ?"
+            " GROUP BY substr(confirm_at,1,10)",
+            (s, e),
+        )
+    }
     trend = []
     day = start
     while day <= end:
         ds = day.isoformat()
-        created = scalar(
-            "SELECT COUNT(*) FROM tickets t WHERE substr(t.created_at,1,10) = ?", (ds,)
-        )
-        done = scalar(
-            "SELECT COUNT(*) FROM tickets t WHERE t.status='confirmed'"
-            " AND substr(t.confirm_at,1,10) = ?", (ds,)
-        )
-        trend.append({"date": ds, "created": created, "done": done})
+        trend.append({
+            "date": ds,
+            "created": int(created_by_day.get(ds, 0)),
+            "done": int(done_by_day.get(ds, 0)),
+        })
         day += timedelta(days=1)
 
-    cutoff = (datetime.now() - timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        sla_pending_minutes = max(1, int(get_setting(conn, "sla_pending_minutes", "15")))
+    except ValueError:
+        sla_pending_minutes = 15
+    cutoff = (datetime.now() - timedelta(minutes=sla_pending_minutes)).strftime("%Y-%m-%d %H:%M:%S")
     overdue_pending = scalar(
         "SELECT COUNT(*) FROM tickets t WHERE t.status='pending'"
         " AND t.created_at < ?",
@@ -189,12 +262,110 @@ def summary(
             "avg_rating": round(rating[0] or 0, 1) if has_perm(staff, "ticket.confirm_result") else None,
             "rating_count": rating[1] if has_perm(staff, "ticket.confirm_result") else None,
             "overdue_pending": overdue_pending,
+            "sla_pending_minutes": sla_pending_minutes,
             "open_total": open_total,
+            "material_cost": material_cost,
         },
         "status": status_counts,
         "faults": faults,
         "engineers": engineers,
         "rooms": rooms,
         "materials": materials,
+        "extra_materials": extra_materials,
         "trend": trend,
     }
+
+
+def _safe_append(sheet, row_values):
+    cells = []
+    for value in row_values:
+        cell = WriteOnlyCell(sheet, value=value)
+        if isinstance(value, str):
+            cell.data_type = "s"
+        cells.append(cell)
+    sheet.append(cells)
+
+
+@router.get("/export.xlsx")
+def export_report(
+    period: str = "week",
+    anchor: str = "",
+    conn: sqlite3.Connection = Depends(get_db),
+    staff: dict = Depends(require_permissions("report.view")),
+):
+    data = summary(period=period, anchor=anchor, conn=conn, staff=staff)
+    s = data["summary"]
+    book = Workbook(write_only=True)
+
+    # Sheet 1: 概览与趋势
+    ws1 = book.create_sheet("概览与趋势")
+    for i in range(1, 5):
+        ws1.column_dimensions[get_column_letter(i)].width = 22
+    _safe_append(ws1, ["统计周期", data["label"], "报表类型", "月报" if data["period"] == "month" else "周报"])
+    _safe_append(ws1, ["指标", "数值"])
+    _safe_append(ws1, ["新增工单", s["created"]])
+    _safe_append(ws1, ["已完成", s["confirmed"]])
+    _safe_append(ws1, ["已取消", s["cancelled"]])
+    _safe_append(ws1, ["平均响应(小时)", s["avg_response_hours"]])
+    _safe_append(ws1, ["平均修复(小时)", s["avg_repair_hours"]])
+    if s["avg_rating"] is not None:
+        _safe_append(ws1, ["服务评分", s["avg_rating"]])
+        _safe_append(ws1, ["评价条数", s["rating_count"]])
+    _safe_append(ws1, [f"超时未受理(>{s['sla_pending_minutes']}分钟)", s["overdue_pending"]])
+    _safe_append(ws1, ["未结单总数", s["open_total"]])
+    _safe_append(ws1, ["库内耗材估算费用(元)", s["material_cost"]])
+    _safe_append(ws1, [])
+    _safe_append(ws1, ["日期", "新增工单", "已完成工单"])
+    for item in data["trend"]:
+        _safe_append(ws1, [item["date"], item["created"], item["done"]])
+
+    # Sheet 2: 故障与房间
+    ws2 = book.create_sheet("故障与房间")
+    for i in range(1, 5):
+        ws2.column_dimensions[get_column_letter(i)].width = 24
+    _safe_append(ws2, ["工单状态", "数量"])
+    for row in data["status"]:
+        _safe_append(ws2, [STATUS_TEXT.get(row["status"], row["status"]), row["count"]])
+    _safe_append(ws2, [])
+    _safe_append(ws2, ["故障类型", "数量"])
+    for row in data["faults"]:
+        _safe_append(ws2, [row["name"], row["count"]])
+    _safe_append(ws2, [])
+    _safe_append(ws2, ["报障房间", "重要等级", "报障次数"])
+    for row in data["rooms"]:
+        _safe_append(ws2, [row["location"], row["importance"], row["count"]])
+
+    # Sheet 3: 工程师工作量
+    ws3 = book.create_sheet("工程师工作量")
+    for i in range(1, 5):
+        ws3.column_dimensions[get_column_letter(i)].width = 18
+    _safe_append(ws3, ["工程师", "接单数", "完成数", "平均修复(小时)"])
+    for row in data["engineers"]:
+        _safe_append(ws3, [row["name"], row["assigned"], row["done"], row["avg_hours"]])
+
+    # Sheet 4: 物资领用与成本
+    ws4 = book.create_sheet("物资领用与成本")
+    for i in range(1, 7):
+        ws4.column_dimensions[get_column_letter(i)].width = 20
+    _safe_append(ws4, ["物资名称", "来源", "领用数量", "单位", "关联工单", "估算费用(元)"])
+    for row in data["materials"]:
+        _safe_append(ws4, [
+            row["name"],
+            "库外临时" if row.get("is_external") else "库内台账",
+            row["qty"],
+            row["unit"],
+            row["tickets"],
+            row.get("cost", 0),
+        ])
+
+    buf = BytesIO()
+    book.save(buf)
+    title = f"运维{'月报' if data['period'] == 'month' else '周报'}-{data['start']}"
+    return Response(
+        buf.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": "attachment; filename*=UTF-8''" + quote(title + ".xlsx"),
+            "Cache-Control": "private, no-store",
+        },
+    )

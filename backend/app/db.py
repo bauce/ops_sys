@@ -1565,6 +1565,14 @@ def migrate(conn: CompatConnection) -> None:
         material_name TEXT NOT NULL, spec TEXT, unit TEXT,
         qty DOUBLE PRECISION NOT NULL, created_at VARCHAR(32) NOT NULL
     )""")
+    _ensure_column(
+        conn,
+        "archived_ticket_materials",
+        "unit_price",
+        "REAL DEFAULT 0",
+        mysql_decl="DOUBLE PRECISION DEFAULT 0",
+        pg_decl="DOUBLE PRECISION DEFAULT 0",
+    )
     if conn.execute("SELECT COUNT(*) FROM custom_roles").fetchone()[0] == 0:
         conn.execute(
             "INSERT INTO custom_roles(name,permissions,active,created_at) VALUES(?,?,1,?)",

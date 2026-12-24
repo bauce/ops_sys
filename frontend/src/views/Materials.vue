@@ -6,10 +6,11 @@
         <div class="page-sub">维修备件台账 · 按分类自动编号 · 入库 / 领用自动扣减</div>
       </div>
       <div class="gap-8" style="flex-wrap: wrap">
-        <el-input v-model="keyword" placeholder="搜索名称 / 编号 / 规格" :prefix-icon="Search" clearable style="width: 210px" @keyup.enter="load" @clear="load" />
-        <el-select v-model="category" placeholder="全部分类" clearable style="width: 130px" @change="load">
+        <el-input v-model="keyword" placeholder="搜索名称 / 编号 / 规格" :prefix-icon="Search" clearable style="width: 210px" @keyup.enter="reload" @clear="reload" />
+        <el-select v-model="category" placeholder="全部分类" clearable style="width: 130px" @change="reload">
           <el-option v-for="c in categoryList" :key="c.id" :label="`${c.name}（${c.prefix}）`" :value="c.name" />
         </el-select>
+        <el-checkbox v-model="lowOnly" @change="reload">只看低库存</el-checkbox>
         <el-button :icon="Refresh" @click="load">刷新</el-button>
         <template v-if="isManager">
           <el-button :icon="Download" @click="exportLedger">导出 Excel</el-button>
@@ -30,7 +31,7 @@
 
     <div class="section-card">
       <div class="muted" style="font-size: 13px; margin-bottom: 10px">
-        共 {{ items.length }} 种物资 · 编号按分类前缀自动生成
+        共 {{ total }} 种物资 · 编号按分类前缀自动生成
       </div>
       <el-table class="desktop-table" :data="items" v-loading="loading">
         <el-table-column prop="code" label="编号" width="105">
@@ -56,11 +57,12 @@
         <el-table-column label="单价" width="90" align="right">
           <template #default="{ row }">¥{{ money(row.unit_price) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="230" align="right">
+        <el-table-column label="操作" width="260" align="right">
           <template #default="{ row }">
             <template v-if="isManager">
               <el-button link type="primary" @click="openStock(row, 'in')">入库</el-button>
               <el-button link type="primary" @click="openStock(row, 'out')">出库</el-button>
+              <el-button link type="warning" @click="openAdjust(row)">盘点</el-button>
             </template>
             <el-button link @click="openLogs(row)">流水</el-button>
             <el-button v-if="isManager" link type="primary" @click="openEdit(row)">编辑</el-button>
@@ -88,11 +90,23 @@
           <div class="m-card-actions">
             <el-button v-if="isManager" size="small" @click="openStock(row, 'in')">入库</el-button>
             <el-button v-if="isManager" size="small" @click="openStock(row, 'out')">出库</el-button>
+            <el-button v-if="isManager" size="small" type="warning" plain @click="openAdjust(row)">盘点</el-button>
             <el-button size="small" @click="openLogs(row)">流水</el-button>
             <el-button v-if="isManager" size="small" type="primary" @click="openEdit(row)">编辑</el-button>
           </div>
         </div>
         <div v-if="!items.length" class="empty-hint">暂无物资，请新增或批量导入</div>
+      </div>
+
+      <div style="display: flex; justify-content: flex-end; margin-top: 14px">
+        <el-pagination
+          v-model:current-page="page"
+          :page-size="pageSize"
+          :total="total"
+          layout="total, prev, pager, next"
+          background
+          @current-change="load"
+        />
       </div>
     </div>
 
@@ -130,8 +144,8 @@
         </el-row>
         <el-form-item label="计量方式">
           <el-radio-group v-model="form.measure_mode" @change="onMeasureChange">
-            <el-radio-button label="quantity">按数量</el-radio-button>
-            <el-radio-button label="usage">按使用次数</el-radio-button>
+            <el-radio-button value="quantity">按数量</el-radio-button>
+            <el-radio-button value="usage">按使用次数</el-radio-button>
           </el-radio-group>
           <div class="muted" style="font-size: 12px; margin-top: 4px">
             不易计量的物资（如散热硅脂）选择「按使用次数」，出库时填写使用次数，系统按次扣减。
@@ -156,6 +170,9 @@
         </el-row>
         <el-form-item label="存放位置">
           <el-input v-model="form.location" placeholder="如 机房A柜" />
+        </el-form-item>
+        <el-form-item label="备注">
+          <el-input v-model="form.remark" type="textarea" :rows="2" maxlength="300" placeholder="选填，如适用机型、采购渠道等" />
         </el-form-item>
       </el-form>
       <template #footer>
@@ -200,6 +217,31 @@
       <template #footer>
         <el-button @click="stockVisible = false">取消</el-button>
         <el-button type="primary" :loading="submitting" @click="doStock">确定</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 盘点调整 -->
+    <el-dialog v-model="adjustVisible" title="库存盘点调整" width="420px" align-center>
+      <div v-if="current" class="muted" style="font-size: 13px; margin-bottom: 14px">
+        {{ current.name }} · 当前账面库存 {{ current.stock }} {{ current.measure_mode === 'usage' ? '次' : current.unit }}
+      </div>
+      <el-form label-position="top">
+        <el-form-item label="实际盘点库存" required>
+          <el-input-number
+            v-model="adjustForm.target_stock"
+            :min="0"
+            :precision="current?.measure_mode === 'usage' ? 0 : undefined"
+            :step="1"
+            style="width: 100%"
+          />
+        </el-form-item>
+        <el-form-item label="盘点原因 / 备注">
+          <el-input v-model="adjustForm.note" placeholder="如 月度盘点差异修正" maxlength="200" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="adjustVisible = false">取消</el-button>
+        <el-button type="primary" :loading="submitting" @click="doAdjust">确认调整</el-button>
       </template>
     </el-dialog>
 
@@ -261,14 +303,17 @@
       <el-table :data="logs" v-loading="logsLoading" size="small">
         <el-table-column label="类型" width="70">
           <template #default="{ row }">
-            <el-tag :type="row.kind === 'in' ? 'success' : 'warning'" size="small" effect="light">
+            <el-tag :type="row.kind === 'in' ? 'success' : (row.kind === 'out' ? 'warning' : 'info')" size="small" effect="light">
               {{ row.kind === 'in' ? '入库' : row.kind === 'out' ? '出库' : '调整' }}
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="数量" width="80" align="center">
+        <el-table-column label="数量" width="90" align="center">
           <template #default="{ row }">
-            <span :style="{ color: row.kind === 'in' ? '#67c23a' : '#e6a23c' }">
+            <span v-if="row.kind === 'adjust'" :style="{ color: Number(row.qty) >= 0 ? '#67c23a' : '#e6a23c' }">
+              {{ Number(row.qty) >= 0 ? '+' : '' }}{{ row.qty }}
+            </span>
+            <span v-else :style="{ color: row.kind === 'in' ? '#67c23a' : '#e6a23c' }">
               {{ row.kind === 'in' ? '+' : '-' }}{{ row.qty }}
             </span>
           </template>
@@ -304,32 +349,41 @@
 
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Download, Plus, Refresh, Search, Upload } from '@element-plus/icons-vue'
 import { api } from '../api'
 import { auth } from '../store'
 import { can, fmtTime, money } from '../utils'
 
+const route = useRoute()
 const items = ref([])
+const total = ref(0)
+const page = ref(1)
+const pageSize = 20
+const lowCount = ref(0)
+const lowOnly = ref(false)
 const categories = ref([])
 const categoryList = ref([])
 const loading = ref(false)
 const keyword = ref('')
 const category = ref('')
 const isManager = computed(() => can(auth.staff, 'material.manage') || can(auth.staff, 'material.approve'))
-const lowCount = computed(() => items.value.filter((i) => i.stock <= i.warn_stock).length)
 
 const editVisible = ref(false)
 const submitting = ref(false)
 const form = reactive({
   id: null, code: '', name: '', category_id: null, spec: '', unit: '个',
-  measure_mode: 'quantity', stock: 0, warn_stock: 0, location: '', unit_price: 0,
+  measure_mode: 'quantity', stock: 0, warn_stock: 0, location: '', unit_price: 0, remark: '',
 })
 
 const stockVisible = ref(false)
 const stockKind = ref('in')
 const current = ref(null)
 const stockForm = reactive({ qty: 1, note: '' })
+
+const adjustVisible = ref(false)
+const adjustForm = reactive({ target_stock: 0, note: '' })
 
 const logsVisible = ref(false)
 const logs = ref([])
@@ -356,15 +410,31 @@ const autoCodeHint = computed(() => {
 })
 
 onMounted(async () => {
+  if (route.query.low_only === '1' || route.query.low_only === 'true') {
+    lowOnly.value = true
+  }
   await load()
   await loadCategories()
 })
 
+function reload() {
+  page.value = 1
+  load()
+}
+
 async function load() {
   loading.value = true
   try {
-    const res = await api.materials({ keyword: keyword.value, category: category.value, page_size: 200 })
+    const res = await api.materials({
+      keyword: keyword.value,
+      category: category.value,
+      low_only: lowOnly.value ? 1 : 0,
+      page: page.value,
+      page_size: pageSize,
+    })
     items.value = res.items
+    total.value = res.total ?? res.items.length
+    lowCount.value = res.low_count ?? items.value.filter((i) => i.stock <= i.warn_stock).length
     categories.value = res.categories || []
     if (!categoryList.value.length) {
       const c = await api.categories()
@@ -397,13 +467,13 @@ function openEdit(row) {
       id: row.id, code: row.code, name: row.name, category_id: row.category_id,
       spec: row.spec, unit: row.unit, measure_mode: row.measure_mode || 'quantity',
       stock: row.stock, warn_stock: row.warn_stock,
-      location: row.location, unit_price: row.unit_price,
+      location: row.location, unit_price: row.unit_price, remark: row.remark || '',
     })
   } else {
     Object.assign(form, {
       id: null, code: '', name: '', category_id: categoryList.value[0]?.id || null,
       spec: '', unit: '个', measure_mode: 'quantity', stock: 0, warn_stock: 0,
-      location: '', unit_price: 0,
+      location: '', unit_price: 0, remark: '',
     })
   }
   editVisible.value = true
@@ -421,13 +491,14 @@ async function saveMaterial() {
         name: form.name, category_id: form.category_id, spec: form.spec, unit: form.unit,
         measure_mode: form.measure_mode,
         warn_stock: form.warn_stock, location: form.location, unit_price: form.unit_price,
+        remark: form.remark,
       })
     } else {
       const res = await api.createMaterial({
         name: form.name, category_id: form.category_id, spec: form.spec, unit: form.unit,
         measure_mode: form.measure_mode,
         stock: form.stock, warn_stock: form.warn_stock, location: form.location,
-        unit_price: form.unit_price,
+        unit_price: form.unit_price, remark: form.remark,
       })
       ElMessage.success(`已新增，编号 ${res.code}`)
     }
@@ -515,8 +586,36 @@ function openImport() {
   loadCategories()
 }
 
+function openAdjust(row) {
+  current.value = row
+  adjustForm.target_stock = Number(row.stock || 0)
+  adjustForm.note = ''
+  adjustVisible.value = true
+}
+
+async function doAdjust() {
+  submitting.value = true
+  try {
+    await api.adjustMaterial(current.value.id, {
+      target_stock: adjustForm.target_stock,
+      note: adjustForm.note,
+    })
+    ElMessage.success('盘点调整已保存')
+    adjustVisible.value = false
+    await load()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    submitting.value = false
+  }
+}
+
 function exportLedger() {
-  const filters = new URLSearchParams({ keyword: keyword.value || '', category: category.value || '' })
+  const filters = new URLSearchParams({
+    keyword: keyword.value || '',
+    category: category.value || '',
+    low_only: lowOnly.value ? 1 : 0,
+  })
   window.location.assign('/api/staff/materials/export.xlsx?' + filters)
 }
 

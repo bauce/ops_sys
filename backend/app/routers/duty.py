@@ -119,7 +119,7 @@ def today_duty(conn):
 def get_week(
     week_start: str = "",
     conn: sqlite3.Connection = Depends(get_db),
-    staff: dict = Depends(current_staff),
+    staff: dict = Depends(require_permissions("duty.manage", "ticket.dispatch")),
 ):
     start, _ = week_range(week_start or date.today().isoformat())
     data = week_payload(conn, start)

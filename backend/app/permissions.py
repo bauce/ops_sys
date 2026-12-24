@@ -80,8 +80,12 @@ def reset_builtin_permissions(conn, role: str) -> list:
 
 
 def parse_ids(value) -> list:
+    if isinstance(value, (list, tuple, set)):
+        raw = ",".join(str(x) for x in value)
+    else:
+        raw = str(value or "")
     out = []
-    for part in str(value or "").replace("，", ",").split(","):
+    for part in raw.replace("，", ",").split(","):
         part = part.strip()
         if part.isdigit():
             out.append(int(part))

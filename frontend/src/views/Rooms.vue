@@ -111,11 +111,13 @@
               @click="preview(row)"
             />
           </div>
-          <div class="m-card-actions">
+          <div class="m-card-actions" style="flex-wrap: wrap">
             <el-button size="small" @click="preview(row)">二维码</el-button>
             <el-button size="small" @click="printOne(row)">打印</el-button>
             <el-button size="small" @click="copyLink(row)">复制链接</el-button>
             <el-button v-if="isAdmin" size="small" type="primary" @click="openEdit(row)">编辑</el-button>
+            <el-button v-if="isAdmin" size="small" type="warning" plain @click="regen(row)">重生成码</el-button>
+            <el-button v-if="isAdmin" size="small" type="danger" plain @click="removeRoom(row)">删除</el-button>
           </div>
         </div>
         <div v-if="!rooms.length" class="empty-hint">暂无房间</div>
@@ -170,9 +172,9 @@
         </el-row>
         <el-form-item label="重要等级">
           <el-radio-group v-model="form.importance">
-            <el-radio-button label="普通" />
-            <el-radio-button label="重要" />
-            <el-radio-button label="核心" />
+            <el-radio-button value="普通">普通</el-radio-button>
+            <el-radio-button value="重要">重要</el-radio-button>
+            <el-radio-button value="核心">核心</el-radio-button>
           </el-radio-group>
         </el-form-item>
         <el-form-item label="备注">

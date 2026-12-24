@@ -5,11 +5,12 @@ import sqlite3
 import time
 from datetime import datetime, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 
+from .. import mailer
 from ..db import get_db, now
-from ..media import MAX_PHOTOS, save_data_url
-from ..schemas import ConfirmIn, TicketCreateIn
+from ..media import MAX_PHOTOS, save_data_url, sign_media_url
+from ..schemas import ConfirmIn, RejectIn, TicketCreateIn
 from ..security import reporter_identity
 from ..tickets_common import STATUS_TEXT, add_log, gen_code, hide_confirmation
 
@@ -64,15 +65,15 @@ def public_ticket(conn: sqlite3.Connection, row, is_owner: bool) -> dict:
     data["assignee_name"] = assignee or data.get("archived_assignee")
     data.pop("archived_assignee", None)
     try:
-        data["photos"] = json.loads(data.get("photos") or "[]")
+        data["photos"] = [sign_media_url(conn, u) for u in json.loads(data.get("photos") or "[]")]
     except (TypeError, ValueError):
         data["photos"] = []
     try:
-        data["videos"] = json.loads(data.get("videos") or "[]")
+        data["videos"] = [sign_media_url(conn, u) for u in json.loads(data.get("videos") or "[]")]
     except (TypeError, ValueError):
         data["videos"] = []
     try:
-        data["solve_photos"] = json.loads(data.get("solve_photos") or "[]")
+        data["solve_photos"] = [sign_media_url(conn, u) for u in json.loads(data.get("solve_photos") or "[]")]
     except (TypeError, ValueError):
         data["solve_photos"] = []
     try:
@@ -381,6 +382,46 @@ def confirm_ticket(
     )
     conn.commit()
     return {"ok": True, "status": "confirmed", "status_text": "已完成"}
+
+
+@router.post("/ticket/{code}/reject")
+def reject_ticket(
+    code: str,
+    payload: RejectIn,
+    background: BackgroundTasks,
+    phone: str = "",
+    tail: str = "",
+    conn: sqlite3.Connection = Depends(get_db),
+    reporter: dict = Depends(reporter_identity),
+):
+    row = conn.execute(
+        "SELECT * FROM tickets WHERE code = ?", (code.strip().upper(),)
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="未找到该报障单")
+    is_owner = row["reporter_id"] == reporter["id"]
+    norm = normalize_phone(phone or tail)
+    if not is_owner and not (norm.isdigit() and len(norm) >= 7 and norm == normalize_phone(row["contact_phone"])):
+        raise HTTPException(status_code=403, detail="无权操作该工单")
+    if row["source"] != "qr":
+        raise HTTPException(status_code=403, detail="此类工单需由有权限的运维人员操作")
+    if row["status"] != "pending_confirm":
+        raise HTTPException(status_code=400, detail="当前状态不能退回重修")
+    reason = payload.reason.strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="请填写退回原因")
+    ts = now()
+    result = conn.execute(
+        "UPDATE tickets SET status='processing', finished_at=NULL, updated_at=?"
+        " WHERE id=? AND status='pending_confirm'",
+        (ts, row["id"]),
+    )
+    if result.rowcount != 1:
+        raise HTTPException(status_code=409, detail="工单状态已变更，请刷新")
+    add_log(conn, row["id"], f"报障人 {row['contact_name']}", "报障人退回重修", reason)
+    conn.commit()
+    background.add_task(mailer.send_rejected, row["id"], reason)
+    return {"ok": True, "status": "processing", "status_text": "处理中"}
 
 
 @router.post("/ticket/{code}/cancel")

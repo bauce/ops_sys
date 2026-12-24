@@ -9,7 +9,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Response
 
 from ..db import get_db, next_material_code, now
-from ..schemas import ImportIn, MaterialIn, MaterialUpdate, StockIn
+from ..schemas import ImportIn, MaterialIn, MaterialUpdate, StockAdjustIn, StockIn
 from ..spreadsheet import excel_rows, export_sheet
 from ..security import current_staff, require_permissions
 
@@ -157,11 +157,14 @@ def list_materials(
     page: int = 1,
     page_size: int = 50,
     conn: sqlite3.Connection = Depends(get_db),
-    staff: dict = Depends(current_staff),
+    staff: dict = Depends(require_permissions("material.view", "material.manage", "material.approve")),
 ):
     where, params = _filters(keyword, category, category_id, low_only)
     total = conn.execute(
         "SELECT COUNT(*) FROM materials WHERE " + " AND ".join(where), params
+    ).fetchone()[0]
+    low_count = conn.execute(
+        "SELECT COUNT(*) FROM materials WHERE active = 1 AND stock <= warn_stock"
     ).fetchone()[0]
     page = max(1, page)
     page_size = min(200, max(1, page_size))
@@ -173,6 +176,9 @@ def list_materials(
     return {
         "items": [dict(r) for r in rows],
         "total": total,
+        "low_count": low_count,
+        "page": page,
+        "page_size": page_size,
         "categories": [
             r["name"]
             for r in conn.execute(
@@ -185,7 +191,12 @@ def list_materials(
 @router.get("/materials/options")
 def material_options(
     conn: sqlite3.Connection = Depends(get_db),
-    staff: dict = Depends(current_staff),
+    staff: dict = Depends(
+        require_permissions(
+            "material.view", "material.manage", "material.approve",
+            "ticket.handle", "ticket.dispatch",
+        )
+    ),
 ):
     rows = conn.execute(
         "SELECT id, code, name, spec, unit, measure_mode, stock FROM materials WHERE active = 1"
@@ -393,12 +404,15 @@ def update_material(
             cat = conn.execute(
                 "SELECT * FROM material_categories WHERE name = ?", (data["category"],)
             ).fetchone()
-        if cat:
-            data["category"] = cat["name"]
-            data["category_id"] = cat["id"]
-    data.pop("category", None)
-    if "category_id" not in data:
-        data.pop("category_id", None)
+        if not cat:
+            raise HTTPException(status_code=400, detail="物资分类不存在")
+        data["category"] = cat["name"]
+        data["category_id"] = cat["id"]
+
+    if "warn_stock" in data and (not math.isfinite(data["warn_stock"]) or data["warn_stock"] < 0):
+        raise HTTPException(status_code=400, detail="预警库存须为非负有限数字")
+    if "unit_price" in data and (not math.isfinite(data["unit_price"]) or data["unit_price"] < 0):
+        raise HTTPException(status_code=400, detail="单价须为非负有限数字")
 
     if not data:
         return {"ok": True}
@@ -437,22 +451,32 @@ def inbound(
     conn: sqlite3.Connection = Depends(get_db),
     staff: dict = Depends(require_permissions("material.manage", "material.approve")),
 ):
-    if payload.qty <= 0:
-        raise HTTPException(status_code=400, detail="入库数量必须大于 0")
-    mat = conn.execute("SELECT * FROM materials WHERE id = ?", (material_id,)).fetchone()
+    if not math.isfinite(payload.qty) or payload.qty <= 0:
+        raise HTTPException(status_code=400, detail="入库数量必须为大于 0 的有限数字")
+    mat = conn.execute(
+        "SELECT * FROM materials WHERE id = ? AND active = 1", (material_id,)
+    ).fetchone()
     if not mat:
         raise HTTPException(status_code=404, detail="物资不存在")
+    if mat["measure_mode"] == "usage" and not float(payload.qty).is_integer():
+        raise HTTPException(status_code=400, detail="按次数计量的物资入库须为整数")
     ts = now()
-    after = mat["stock"] + payload.qty
-    conn.execute(
-        "UPDATE materials SET stock = ?, updated_at = ? WHERE id = ?",
-        (after, ts, material_id),
+    result = conn.execute(
+        "UPDATE materials SET stock = stock + ?, updated_at = ? WHERE id = ? AND active = 1",
+        (payload.qty, ts, material_id),
     )
+    if result.rowcount != 1:
+        conn.rollback()
+        raise HTTPException(status_code=404, detail="物资不存在或已停用")
+    after = conn.execute(
+        "SELECT stock FROM materials WHERE id = ?", (material_id,)
+    ).fetchone()["stock"]
+    before = round(float(after) - float(payload.qty), 6)
     conn.execute(
         "INSERT INTO stock_logs(material_id,kind,qty,before_stock,after_stock,ticket_id,"
         "operator,note,created_at) VALUES(?,'in',?,?,?,?,?,?,?)",
         (
-            material_id, payload.qty, mat["stock"], after, payload.ticket_id,
+            material_id, payload.qty, before, after, payload.ticket_id,
             staff["name"], payload.note.strip(), ts,
         ),
     )
@@ -467,29 +491,77 @@ def outbound(
     conn: sqlite3.Connection = Depends(get_db),
     staff: dict = Depends(require_permissions("material.manage", "material.approve")),
 ):
-    if payload.qty <= 0:
-        raise HTTPException(status_code=400, detail="出库数量必须大于 0")
-    mat = conn.execute("SELECT * FROM materials WHERE id = ?", (material_id,)).fetchone()
+    if not math.isfinite(payload.qty) or payload.qty <= 0:
+        raise HTTPException(status_code=400, detail="出库数量必须为大于 0 的有限数字")
+    mat = conn.execute(
+        "SELECT * FROM materials WHERE id = ? AND active = 1", (material_id,)
+    ).fetchone()
     if not mat:
         raise HTTPException(status_code=404, detail="物资不存在")
-    if mat["stock"] < payload.qty:
-        raise HTTPException(status_code=400, detail="库存不足")
+    if mat["measure_mode"] == "usage" and not float(payload.qty).is_integer():
+        raise HTTPException(status_code=400, detail="按次数计量的物资出库须为整数")
     ts = now()
-    after = mat["stock"] - payload.qty
-    conn.execute(
-        "UPDATE materials SET stock = ?, updated_at = ? WHERE id = ?",
-        (after, ts, material_id),
+    result = conn.execute(
+        "UPDATE materials SET stock = stock - ?, updated_at = ?"
+        " WHERE id = ? AND active = 1 AND stock >= ?",
+        (payload.qty, ts, material_id, payload.qty),
     )
+    if result.rowcount != 1:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail="库存不足")
+    after = conn.execute(
+        "SELECT stock FROM materials WHERE id = ?", (material_id,)
+    ).fetchone()["stock"]
+    before = round(float(after) + float(payload.qty), 6)
     conn.execute(
         "INSERT INTO stock_logs(material_id,kind,qty,before_stock,after_stock,ticket_id,"
         "operator,note,created_at) VALUES(?,'out',?,?,?,?,?,?,?)",
         (
-            material_id, payload.qty, mat["stock"], after, payload.ticket_id,
+            material_id, payload.qty, before, after, payload.ticket_id,
             staff["name"], payload.note.strip(), ts,
         ),
     )
     conn.commit()
     return {"ok": True, "stock": after}
+
+
+@router.post("/materials/{material_id}/adjust")
+def adjust_stock(
+    material_id: int,
+    payload: StockAdjustIn,
+    conn: sqlite3.Connection = Depends(get_db),
+    staff: dict = Depends(require_permissions("material.manage", "material.approve")),
+):
+    if not math.isfinite(payload.target_stock) or payload.target_stock < 0:
+        raise HTTPException(status_code=400, detail="盘点库存须为非负有限数字")
+    mat = conn.execute(
+        "SELECT * FROM materials WHERE id = ? AND active = 1", (material_id,)
+    ).fetchone()
+    if not mat:
+        raise HTTPException(status_code=404, detail="物资不存在")
+    if mat["measure_mode"] == "usage" and not float(payload.target_stock).is_integer():
+        raise HTTPException(status_code=400, detail="按次数计量的物资库存须为整数")
+    before = float(mat["stock"])
+    after = float(payload.target_stock)
+    diff = round(after - before, 4)
+    ts = now()
+    result = conn.execute(
+        "UPDATE materials SET stock = ?, updated_at = ? WHERE id = ? AND active = 1 AND stock = ?",
+        (after, ts, material_id, mat["stock"]),
+    )
+    if result.rowcount != 1:
+        conn.rollback()
+        raise HTTPException(status_code=409, detail="库存已变更，请刷新后重试")
+    conn.execute(
+        "INSERT INTO stock_logs(material_id,kind,qty,before_stock,after_stock,ticket_id,"
+        "operator,note,created_at) VALUES(?,'adjust',?,?,?,NULL,?,?,?)",
+        (
+            material_id, diff, before, after,
+            staff["name"], payload.note.strip() or "库存盘点调整", ts,
+        ),
+    )
+    conn.commit()
+    return {"ok": True, "stock": after, "diff": diff}
 
 
 @router.get("/stock-logs")
@@ -499,7 +571,7 @@ def stock_logs(
     page: int = 1,
     page_size: int = 30,
     conn: sqlite3.Connection = Depends(get_db),
-    staff: dict = Depends(current_staff),
+    staff: dict = Depends(require_permissions("material.view", "material.manage", "material.approve")),
 ):
     where, params = ["1=1"], []
     if material_id:
