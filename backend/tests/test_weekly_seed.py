@@ -13,6 +13,7 @@ class WeeklySeedTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch.dict(
             os.environ, clear=True, OPS_DB=folder + "/ops.db", OPS_DB_CONFIG=folder + "/config.json"
         ):
+            os.environ["OPS_TEST_MODE"] = "1"
             db.init_db()
             with closing(db.connect()) as conn:
                 for mode, seed in (("0", "0"), ("1", "0"), ("0", "1")):

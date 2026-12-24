@@ -99,10 +99,14 @@ def delete_category(
     staff: dict = Depends(require_permissions("material.manage", "material.approve")),
 ):
     used = conn.execute(
-        "SELECT COUNT(*) FROM materials WHERE category_id = ?", (category_id,)
+        "SELECT COUNT(*) FROM materials WHERE category_id = ? AND active = 1", (category_id,)
     ).fetchone()[0]
     if used:
         raise HTTPException(status_code=400, detail="该分类下还有物资，无法删除")
+    conn.execute(
+        "UPDATE materials SET category_id = NULL WHERE category_id = ? AND active = 0",
+        (category_id,),
+    )
     conn.execute("DELETE FROM material_categories WHERE id = ?", (category_id,))
     conn.commit()
     return {"ok": True}
@@ -402,6 +406,25 @@ def update_material(
     sets = ", ".join(f"{k} = ?" for k in data)
     conn.execute(
         f"UPDATE materials SET {sets} WHERE id = ?", list(data.values()) + [material_id]
+    )
+    conn.commit()
+    return {"ok": True}
+
+
+@router.delete("/materials/{material_id}")
+def delete_material(
+    material_id: int,
+    conn: sqlite3.Connection = Depends(get_db),
+    staff: dict = Depends(require_permissions("material.manage", "material.approve")),
+):
+    row = conn.execute(
+        "SELECT id FROM materials WHERE id = ? AND active = 1", (material_id,)
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="物资不存在")
+    conn.execute(
+        "UPDATE materials SET active = 0, updated_at = ? WHERE id = ?",
+        (now(), material_id),
     )
     conn.commit()
     return {"ok": True}

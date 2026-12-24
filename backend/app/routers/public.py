@@ -20,7 +20,7 @@ PUBLIC_FIELDS = (
     " contact_phone, expect_time, photos, videos, created_at, accepted_at, started_at,"
     " finished_at, confirm_at, rating, confirm_comment, signature, fault_cause,"
     " solve_note, final_fault_type, solve_photos, extra_materials,"
-    " room_id, assignee_id, dispatcher_id, reporter_id"
+    " room_id, assignee_id, dispatcher_id, reporter_id, archived_assignee"
 )
 
 # 简单的内存限流：同一匿名身份 10 分钟内最多查询 20 次
@@ -61,7 +61,8 @@ def public_ticket(conn: sqlite3.Connection, row, is_owner: bool) -> dict:
             "SELECT name FROM staff WHERE id = ?", (data["assignee_id"],)
         ).fetchone()
         assignee = r["name"] if r else None
-    data["assignee_name"] = assignee
+    data["assignee_name"] = assignee or data.get("archived_assignee")
+    data.pop("archived_assignee", None)
     try:
         data["photos"] = json.loads(data.get("photos") or "[]")
     except (TypeError, ValueError):
@@ -86,8 +87,9 @@ def public_ticket(conn: sqlite3.Connection, row, is_owner: bool) -> dict:
     stock_mats = [
         {**dict(m), "is_external": False}
         for m in conn.execute(
-            "SELECT material_name, spec, unit, qty FROM ticket_materials WHERE ticket_id = ?",
-            (data["id"],),
+            "SELECT material_name, spec, unit, qty FROM ticket_materials WHERE ticket_id = ? "
+            "UNION ALL SELECT material_name, spec, unit, qty FROM archived_ticket_materials WHERE ticket_id = ?",
+            (data["id"], data["id"]),
         )
     ]
     data["materials"] = stock_mats + data["extra_materials"]

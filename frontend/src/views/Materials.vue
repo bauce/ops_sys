@@ -159,8 +159,15 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="editVisible = false">取消</el-button>
-        <el-button type="primary" :loading="submitting" @click="saveMaterial">保存</el-button>
+        <div style="display: flex; justify-content: space-between; align-items: center; width: 100%">
+          <div>
+            <el-button v-if="form.id" type="danger" plain :loading="submitting" @click="removeMaterial">删除</el-button>
+          </div>
+          <div>
+            <el-button @click="editVisible = false">取消</el-button>
+            <el-button type="primary" :loading="submitting" @click="saveMaterial">保存</el-button>
+          </div>
+        </div>
       </template>
     </el-dialog>
 
@@ -297,7 +304,7 @@
 
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { Download, Plus, Refresh, Search, Upload } from '@element-plus/icons-vue'
 import { api } from '../api'
 import { auth } from '../store'
@@ -427,6 +434,25 @@ async function saveMaterial() {
     if (form.id) ElMessage.success('保存成功')
     editVisible.value = false
     await load()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    submitting.value = false
+  }
+}
+
+async function removeMaterial() {
+  try {
+    await ElMessageBox.confirm(`确定删除物资「${form.name}」？`, '删除物资', { type: 'warning' })
+  } catch (e) {
+    return
+  }
+  submitting.value = true
+  try {
+    await api.deleteMaterial(form.id)
+    ElMessage.success('已删除')
+    editVisible.value = false
+    await Promise.all([load(), loadCategories()])
   } catch (e) {
     ElMessage.error(e.message)
   } finally {

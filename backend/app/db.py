@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
+from .test_mode import is_test_mode
+
 
 def hash_password(password: str, salt: str) -> str:
     return hashlib.pbkdf2_hmac(
@@ -228,6 +230,38 @@ def parse_db_url(url: str) -> dict:
 
 
 def load_db_config() -> dict:
+    env_url = os.environ.get("OPS_DB_URL", "").strip() or os.environ.get("DATABASE_URL", "").strip()
+    if env_url:
+        cfg = parse_db_url(env_url)
+        cfg["source"] = "env"
+        return cfg
+
+    env_type = os.environ.get("OPS_DB_TYPE", "").strip().lower()
+    env_host = os.environ.get("OPS_DB_HOST", "").strip()
+    if env_type and env_type not in ENGINE_ALIASES:
+        raise ValueError("OPS_DB_TYPE 不支持该数据库类型")
+    if (env_type and ENGINE_ALIASES[env_type] != "sqlite") or env_host:
+        eng = ENGINE_ALIASES.get(env_type or "mysql", "mysql")
+        if eng == "sqlite":
+            eng = "mysql"
+        port_raw = os.environ.get("OPS_DB_PORT", "").strip()
+        if not env_host or not os.environ.get("OPS_DB_NAME", "").strip():
+            raise ValueError("请配置 OPS_DB_HOST 和 OPS_DB_NAME")
+        if port_raw and (not port_raw.isdigit() or not 1 <= int(port_raw) <= 65535):
+            raise ValueError("OPS_DB_PORT 必须为 1 到 65535")
+        return {
+            "engine": eng,
+            "path": "",
+            "host": env_host,
+            "port": int(port_raw) if port_raw.isdigit() else DEFAULT_DB_PORTS[eng],
+            "user": os.environ.get("OPS_DB_USER", "").strip(),
+            "password": os.environ.get("OPS_DB_PASSWORD", ""),
+            "database": os.environ.get("OPS_DB_NAME", "").strip(),
+            "ssl": _truthy(os.environ.get("OPS_DB_SSL", "")),
+            "charset": "utf8mb4",
+            "source": "env",
+        }
+
     cfg_path = config_file_path()
     if cfg_path.is_file():
         try:
@@ -261,32 +295,6 @@ def load_db_config() -> dict:
                 }
         except Exception:
             pass
-
-    env_url = os.environ.get("OPS_DB_URL", "").strip()
-    if env_url:
-        cfg = parse_db_url(env_url)
-        cfg["source"] = "env"
-        return cfg
-
-    env_type = os.environ.get("OPS_DB_TYPE", "").strip().lower()
-    env_host = os.environ.get("OPS_DB_HOST", "").strip()
-    if (env_type and ENGINE_ALIASES.get(env_type, "sqlite") != "sqlite") or env_host:
-        eng = ENGINE_ALIASES.get(env_type or "mysql", "mysql")
-        if eng == "sqlite":
-            eng = "mysql"
-        port_raw = os.environ.get("OPS_DB_PORT", "").strip()
-        return {
-            "engine": eng,
-            "path": "",
-            "host": env_host,
-            "port": int(port_raw) if port_raw.isdigit() else DEFAULT_DB_PORTS[eng],
-            "user": os.environ.get("OPS_DB_USER", "").strip(),
-            "password": os.environ.get("OPS_DB_PASSWORD", ""),
-            "database": os.environ.get("OPS_DB_NAME", "").strip(),
-            "ssl": _truthy(os.environ.get("OPS_DB_SSL", "")),
-            "charset": "utf8mb4",
-            "source": "env",
-        }
 
     return {
         "engine": "sqlite",
@@ -376,6 +384,10 @@ def reset_db_config() -> dict:
     return load_db_config()
 
 
+def db_env_managed() -> bool:
+    return any(os.environ.get(key, "").strip() for key in ("OPS_DB_URL", "DATABASE_URL", "OPS_DB_HOST"))
+
+
 def public_db_config(cfg: dict) -> dict:
     eng = cfg.get("engine", "sqlite")
     if eng == "sqlite":
@@ -393,6 +405,7 @@ def public_db_config(cfg: dict) -> dict:
         "ssl": bool(cfg.get("ssl", False)),
         "charset": cfg.get("charset", "utf8mb4"),
         "password_set": bool(cfg.get("password")),
+        "env_managed": db_env_managed(),
         "source": cfg.get("source", "default"),
         "summary": summary,
     }
@@ -1542,7 +1555,16 @@ def migrate(conn: CompatConnection) -> None:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tickets_asset ON tickets(asset_id)")
     except Exception:
         pass
-    _ensure_usage_material(conn)
+    if is_test_mode():
+        _ensure_usage_material(conn)
+    _ensure_column(conn, "tickets", "archived_assignee_id", "INTEGER", mysql_decl="INT")
+    for column in ("archived_assignee", "archived_dispatcher", "archived_asset"):
+        _ensure_column(conn, "tickets", column, "TEXT", mysql_decl="LONGTEXT")
+    conn.execute("""CREATE TABLE IF NOT EXISTS archived_ticket_materials (
+        ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+        material_name TEXT NOT NULL, spec TEXT, unit TEXT,
+        qty DOUBLE PRECISION NOT NULL, created_at VARCHAR(32) NOT NULL
+    )""")
     if conn.execute("SELECT COUNT(*) FROM custom_roles").fetchone()[0] == 0:
         conn.execute(
             "INSERT INTO custom_roles(name,permissions,active,created_at) VALUES(?,?,1,?)",
@@ -1630,7 +1652,10 @@ def migrate(conn: CompatConnection) -> None:
 
 
 def seed(conn: CompatConnection) -> None:
-    """首次启动写入演示数据。"""
+    """仅测试模式初始化样例。正式版在结构迁移完成后创建账号。"""
+    init_setting(conn, "public_base_url", "")
+    if not is_test_mode():
+        return
     if conn.execute("SELECT COUNT(*) FROM staff").fetchone()[0] == 0:
         users = [
             ("admin", "系统管理员", "admin", "13800000000", "admin123"),
@@ -1766,7 +1791,6 @@ def seed(conn: CompatConnection) -> None:
                 ),
             )
 
-    init_setting(conn, "public_base_url", "")
     conn.commit()
 
 
@@ -1778,6 +1802,9 @@ def init_db(cfg: Optional[dict] = None) -> None:
         conn.commit()
         seed(conn)
         migrate(conn)
+        if not is_test_mode():
+            from .production import initialize_accounts
+            initialize_accounts(conn)
         conn.commit()
     finally:
         conn.close()

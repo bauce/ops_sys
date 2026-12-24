@@ -82,7 +82,11 @@ cd "/Users/harv3y/Documents/work_space/物资管理"
 
 ### 默认账号（首次启动自动创建，请登录后修改密码）
 
-> 为避免账号信息暴露，登录页不再展示默认账号；账号密码仅保留在本文档中。
+正式版新库只有管理员 `admin` 和运维组长 `leader`。首次部署前分别设置 `OPS_ADMIN_PASSWORD` 和 `OPS_LEADER_PASSWORD`。未设置时管理员沿用原初始密码，组长密码随机生成，可由管理员重置。正式版不生成房间、设备台账、物资或工单，保留填单字典和物资分类。
+
+数据库支持 `OPS_DB_URL`、`DATABASE_URL` 或 `OPS_DB_TYPE` 等分项配置。旧库清理须显式开启，详见[部署说明](DEPLOY-DOKPLOY.md)。
+
+以下为测试版的演示账号。
 
 | 角色 | 账号 | 密码 | 权限 |
 | --- | --- | --- | --- |
@@ -228,7 +232,7 @@ cd "/Users/harv3y/Documents/work_space/物资管理"
 
 ## 演示数据
 
-首次启动会生成基础数据（8 个房间、14 种物资、4 个账号、9 类故障类型、14 种设备）。代码仓库另附脚本可批量生成更完整的演示工单：
+测试模式首次启动会生成基础数据（8 个房间、14 种物资、4 个账号、9 类故障类型、14 种设备）。代码仓库另附脚本可批量生成更完整的演示工单：
 
 ```bash
 ./.venv/bin/python tools/seed_demo_tickets.py
@@ -285,7 +289,7 @@ cd "/Users/harv3y/Documents/work_space/物资管理"
 ## 数据与备份
 
 - 数据在 `backend/data/ops.db`（SQLite，WAL）。**备份**：停服后复制 `backend/data/`。
-- **清空重来**：停服后删除 `backend/data/ops.db*`，重启会重建演示数据。
+- **清空重来**：停服后删除 `backend/data/ops.db*`，重启后根据运行模式初始化空库。
 - 启动时自动做兼容迁移：补 `email`、`source`、转派表、邮件配置项等，无需手工处理。
 - 接口文档：<http://127.0.0.1:8008/api/docs>
 

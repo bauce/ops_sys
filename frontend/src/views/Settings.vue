@@ -176,9 +176,9 @@
             :closable="false"
             show-icon
             style="margin-bottom: 16px; border-radius: 8px"
-            title="切换数据库前请先点击「测试连接」。切换到新空库会自动建表并初始化默认管理员（admin / admin123），原库数据不会自动迁移；保存后建议重新登录。"
+            :title="dbCurrent.env_managed ? '数据库由部署环境变量管理。请在部署平台修改连接配置后重启应用。' : '切换数据库前请测试连接。新空库会自动建表并初始化账号，原库数据不会自动迁移。'"
           />
-          <el-form label-position="top" style="max-width: 720px">
+          <el-form v-if="!dbCurrent.env_managed" label-position="top" style="max-width: 720px">
             <el-form-item label="数据库类型">
               <el-radio-group v-model="dbForm.engine" @change="onDbEngineChange">
                 <el-radio-button value="sqlite">SQLite（本地默认）</el-radio-button>
@@ -386,10 +386,11 @@
                 />
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="160" align="right">
+            <el-table-column label="操作" width="210" align="right">
               <template #default="{ row }">
                 <el-button link type="primary" @click="openEditUser(row)">编辑</el-button>
                 <el-button link type="primary" @click="openReset(row)">重置密码</el-button>
+                <el-button link type="danger" :disabled="!canDeleteUser(row)" @click="removeUser(row)">删除</el-button>
               </template>
             </el-table-column>
           </el-table>
@@ -566,8 +567,21 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="editUserVisible = false">取消</el-button>
-        <el-button type="primary" :loading="submitting" @click="saveUser">保存</el-button>
+        <div style="display: flex; justify-content: space-between; align-items: center; width: 100%">
+          <div>
+            <el-button
+              v-if="canDeleteUser(editUserForm)"
+              type="danger"
+              plain
+              :loading="submitting"
+              @click="removeUser(editUserForm)"
+            >删除</el-button>
+          </div>
+          <div>
+            <el-button @click="editUserVisible = false">取消</el-button>
+            <el-button type="primary" :loading="submitting" @click="saveUser">保存</el-button>
+          </div>
+        </div>
       </template>
     </el-dialog>
 
@@ -670,7 +684,7 @@ const loading = ref(false)
 const createVisible = ref(false)
 const resetVisible = ref(false)
 const editUserVisible = ref(false)
-const editUserForm = reactive({ id: null, name: '', phone: '', email: '', roles: [], role_ids: [] })
+const editUserForm = reactive({ id: null, username: '', name: '', phone: '', email: '', roles: [], role_ids: [] })
 const mail = reactive({
   smtp_host: '', smtp_port: '587', smtp_secure: 'starttls', smtp_user: '',
   smtp_password: '', mail_from: '', mail_from_name: '信息化运维系统',
@@ -939,11 +953,47 @@ async function doCreate() {
 
 function openEditUser(row) {
   Object.assign(editUserForm, {
-    id: row.id, name: row.name, phone: row.phone || '',
+    id: row.id, username: row.username || '', name: row.name, phone: row.phone || '',
     email: row.email || '', roles: [...(row.roles || [row.role])],
     role_ids: [...(row.role_ids || [])],
   })
   editUserVisible.value = true
+}
+
+function canDeleteUser(row) {
+  if (!row || !row.id) return false
+  if (row.username === 'admin') return false
+  if (row.id === auth.staff?.id) return false
+  if (!isAdmin.value) {
+    const roles = row.roles || (row.role ? [row.role] : [])
+    if (roles.some((r) => r !== 'engineer')) return false
+    if ((row.role_ids || []).length > 0) return false
+  }
+  return true
+}
+
+async function removeUser(row) {
+  try {
+    await ElMessageBox.confirm(
+      `确定删除账号「${row.name}（${row.username}）」？删除后无法恢复，历史工单中的办理人记录将保留。`,
+      '删除账号',
+      { type: 'warning', confirmButtonText: '确认删除', cancelButtonText: '取消' }
+    )
+  } catch (e) {
+    return
+  }
+  submitting.value = true
+  try {
+    await api.deleteUser(row.id)
+    ElMessage.success('账号已删除')
+    editUserVisible.value = false
+    await loadUsers()
+    if (isAdmin.value) await loadRoles()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    submitting.value = false
+  }
 }
 
 function roleName(r) {

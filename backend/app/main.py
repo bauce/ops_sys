@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .auto_confirm import run_auto_confirm
 from .db import DATA_DIR, init_db
+from .production import cleanup_if_requested
 from .test_mode import is_test_mode
 from .test_seed import maybe_seed_test_data
 from .routers import assets, config, duty, materials, public, reports, rooms, staff_auth, staff_tickets
@@ -25,6 +26,8 @@ async def lifespan(app):
     init_db()
     if is_test_mode():
         print("[WARN] OPS_TEST_MODE=1：已启用免密登录，仅限测试环境使用！")
+    else:
+        cleanup_if_requested()
     maybe_seed_test_data()
     stop = asyncio.Event()
     worker = asyncio.create_task(run_auto_confirm(stop))

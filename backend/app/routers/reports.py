@@ -96,9 +96,10 @@ def summary(
 
     eng_map = {}
     for r in conn.execute(
-        f"""SELECT t.assignee_id, st.name, t.status, t.created_at, t.finished_at
-            FROM tickets t JOIN staff st ON st.id = t.assignee_id
-            WHERE {base}""",
+        f"""SELECT COALESCE(t.assignee_id, t.archived_assignee_id) AS assignee_id,
+                   COALESCE(st.name, t.archived_assignee) AS name, t.status, t.created_at, t.finished_at
+            FROM tickets t LEFT JOIN staff st ON st.id = t.assignee_id
+            WHERE {base} AND (st.id IS NOT NULL OR t.archived_assignee_id IS NOT NULL)""",
         (s, e),
     ):
         bucket = eng_map.setdefault(
@@ -138,11 +139,12 @@ def summary(
     materials = [
         {"name": r["material_name"], "unit": r["unit"] or "", "qty": r["qty"], "tickets": r["tickets"]}
         for r in conn.execute(
-            """SELECT tm.material_name, m.unit, SUM(tm.qty) qty, COUNT(DISTINCT tm.ticket_id) tickets
-               FROM ticket_materials tm JOIN tickets t ON t.id = tm.ticket_id
-               JOIN materials m ON m.id = tm.material_id
+            """SELECT tm.material_name, tm.unit, SUM(tm.qty) qty, COUNT(DISTINCT tm.ticket_id) tickets
+               FROM (SELECT ticket_id, material_name, unit, qty FROM ticket_materials
+                     UNION ALL SELECT ticket_id, material_name, unit, qty FROM archived_ticket_materials) tm
+               JOIN tickets t ON t.id = tm.ticket_id
                WHERE t.status='confirmed' AND substr(t.confirm_at,1,10) BETWEEN ? AND ?
-               GROUP BY tm.material_name, m.unit ORDER BY qty DESC LIMIT 8""",
+               GROUP BY tm.material_name, tm.unit ORDER BY qty DESC LIMIT 8""",
             (s, e),
         )
     ]

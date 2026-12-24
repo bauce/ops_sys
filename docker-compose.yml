@@ -9,7 +9,11 @@ services:
     restart: unless-stopped
     environment:
       TZ: Asia/Shanghai
-      OPS_DB: /app/backend/data/ops.db
+      OPS_DB: ${OPS_DB:-/app/backend/data/ops.db}
+      DATABASE_URL: ${DATABASE_URL:-}
+      OPS_PRODUCTION_CLEANUP: ${OPS_PRODUCTION_CLEANUP:-0}
+      OPS_ADMIN_PASSWORD: ${OPS_ADMIN_PASSWORD:-}
+      OPS_LEADER_PASSWORD: ${OPS_LEADER_PASSWORD:-}
       OPS_DB_TYPE: ${OPS_DB_TYPE:-sqlite}
       OPS_DB_URL: ${OPS_DB_URL:-}
       OPS_DB_HOST: ${OPS_DB_HOST:-}

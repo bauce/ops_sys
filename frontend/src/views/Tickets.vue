@@ -197,7 +197,7 @@
         </div>
 
         <template v-if="detail.asset">
-          <div class="sub-label">关联设备台账</div>
+          <div class="sub-label">{{ detail.asset_id ? '关联设备台账' : '历史设备信息' }}</div>
           <div class="asset-card">
             <div class="asset-head">
               <div>
@@ -209,6 +209,7 @@
                 link
                 type="primary"
                 size="small"
+                v-if="detail.asset_id"
                 @click="$router.push({ path: '/admin/assets', query: { keyword: detail.asset.code } })"
               >查看台账</el-button>
             </div>

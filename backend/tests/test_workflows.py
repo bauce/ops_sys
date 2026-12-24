@@ -197,3 +197,78 @@ class WorkflowTest(unittest.TestCase):
             self.assertNotIn("管理密码", list(sheet.values)[0])
             if base == assets:
                 self.assertEqual(sheet["D2"].data_type, "s")
+
+    def test_delete_material_asset_and_user(self):
+        admin = self.client("admin")
+        dispatcher = self.client("dispatcher")
+        engineer = self.client("lisi")
+
+        # 1. 物资删除与分类联动
+        cat_res = admin.post("/api/staff/categories", json={"name": "测试分类", "prefix": "CS"})
+        self.assertEqual(cat_res.status_code, 200, cat_res.text)
+        cat_id = cat_res.json()["id"]
+        mat_res = admin.post("/api/staff/materials", json={
+            "name": "待删物资", "category_id": cat_id, "spec": "1个", "unit": "个", "stock": 5, "warn_stock": 1,
+        })
+        self.assertEqual(mat_res.status_code, 200, mat_res.text)
+        mat_id = mat_res.json()["id"]
+        self.assertEqual(engineer.delete(f"/api/staff/materials/{mat_id}").status_code, 403)
+        self.assertEqual(admin.delete(f"/api/staff/materials/{mat_id}").status_code, 200)
+        self.assertEqual(admin.delete(f"/api/staff/materials/{mat_id}").status_code, 404)
+        self.assertFalse(any(m["id"] == mat_id for m in admin.get("/api/staff/materials").json()["items"]))
+        self.assertEqual(admin.delete(f"/api/staff/categories/{cat_id}").status_code, 200)
+
+        # 2. 设备删除
+        asset_res = admin.post("/api/staff/assets", json={"name": "待删设备", "category": "其他"})
+        self.assertEqual(asset_res.status_code, 200, asset_res.text)
+        asset_id = asset_res.json()["id"]
+        self.assertEqual(engineer.delete(f"/api/staff/assets/{asset_id}").status_code, 403)
+        self.assertEqual(admin.delete(f"/api/staff/assets/{asset_id}").status_code, 200)
+        self.assertEqual(admin.delete(f"/api/staff/assets/{asset_id}").status_code, 404)
+        self.assertFalse(any(a["id"] == asset_id for a in admin.get("/api/staff/assets").json()["items"]))
+
+        # 3. 运维账号删除（权限校验 + 外键归档保护）
+        admin_id = self.conn.execute("SELECT id FROM staff WHERE username='admin'").fetchone()[0]
+        disp_id = self.conn.execute("SELECT id FROM staff WHERE username='dispatcher'").fetchone()[0]
+        zhang_id = self.conn.execute("SELECT id FROM staff WHERE username='zhangsan'").fetchone()[0]
+        lisi_id = self.conn.execute("SELECT id FROM staff WHERE username='lisi'").fetchone()[0]
+        lead_id = self.conn.execute("SELECT id FROM custom_roles WHERE name='运维组长'").fetchone()[0]
+
+        # 不能删自己和默认 admin
+        self.assertEqual(admin.delete(f"/api/staff/users/{admin_id}").status_code, 400)
+        self.assertEqual(dispatcher.delete(f"/api/staff/users/{admin_id}").status_code, 403)
+        self.assertEqual(dispatcher.delete(f"/api/staff/users/{disp_id}").status_code, 403)
+
+        # 非管理员不能删除带有自定义角色的工程师
+        self.conn.execute("UPDATE staff SET custom_role_ids=? WHERE id=?", (str(lead_id), zhang_id))
+        self.conn.commit()
+        self.assertEqual(dispatcher.delete(f"/api/staff/users/{zhang_id}").status_code, 403)
+
+        # 为 lisi 创建工单、转派和值班关联后由管理员删除，验证归档且无外键冲突
+        t = self.ticket()
+        self.conn.execute(
+            "UPDATE tickets SET status='processing', dispatcher_id=?, assignee_id=? WHERE id=?",
+            (lisi_id, lisi_id, t["id"]),
+        )
+        self.conn.execute(
+            "INSERT INTO transfers(ticket_id, from_staff_id, to_staff_id, note, created_at) VALUES(?,?,?,?,?)",
+            (t["id"], lisi_id, zhang_id, "交接测试", db.now()),
+        )
+        self.conn.execute(
+            "INSERT INTO duty_weeks(week_start, staff_ids, created_by, created_at) VALUES(?,?,?,?)",
+            ("2026-12-21", f"[{zhang_id}, {lisi_id}]", lisi_id, db.now()),
+        )
+        self.conn.commit()
+
+        res = admin.delete(f"/api/staff/users/{lisi_id}")
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(self.conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+        self.assertIsNone(self.conn.execute("SELECT 1 FROM staff WHERE id=?", (lisi_id,)).fetchone())
+        detail = admin.get(f"/api/staff/tickets/{t['id']}").json()
+        self.assertEqual(detail["assignee_name"], "李工")
+        self.assertEqual(detail["dispatcher_name"], "李工")
+        self.assertTrue(any(log["action"] == "历史转派" for log in detail["logs"]))
+        self.assertEqual(
+            self.conn.execute("SELECT staff_ids FROM duty_weeks WHERE week_start='2026-12-21'").fetchone()[0],
+            f"[{zhang_id}]",
+        )

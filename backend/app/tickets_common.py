@@ -106,7 +106,12 @@ def ticket_detail(conn: sqlite3.Connection, ticket_id: int):
     data["extra_materials"] = [
         {**m, "is_external": True} for m in extra_mats if isinstance(m, dict)
     ]
-    data["asset"] = None
+    data.pop("archived_assignee_id", None)
+    for field in ("dispatcher", "assignee"):
+        name = field + "_name"
+        archived = data.pop("archived_" + field)
+        data[name] = data[name] or archived
+    data["asset"] = json.loads(data.pop("archived_asset") or "null")
     if data.get("asset_id"):
         ast = conn.execute(
             "SELECT id, code, name, category, brand_model, location, rack_position, status"
@@ -119,8 +124,9 @@ def ticket_detail(conn: sqlite3.Connection, ticket_id: int):
         {**dict(m), "is_external": False}
         for m in conn.execute(
             "SELECT material_id, material_name, spec, unit, qty FROM ticket_materials"
-            " WHERE ticket_id = ? ORDER BY id",
-            (ticket_id,),
+            " WHERE ticket_id = ? UNION ALL SELECT NULL, material_name, spec, unit, qty "
+            "FROM archived_ticket_materials WHERE ticket_id = ?",
+            (ticket_id, ticket_id),
         )
     ]
     data["materials"] = stock_mats + data["extra_materials"]

@@ -91,7 +91,7 @@ def list_tickets(
                   t.contact_name, t.contact_phone, t.expect_time, t.created_at,
                   t.accepted_at, t.finished_at, t.rating, t.assignee_id, t.room_id,
                   t.source, t.asset_id, t.final_fault_type, ast.code AS asset_code, ast.name AS asset_name,
-                  a.name AS assignee_name
+                  COALESCE(a.name, t.archived_assignee) AS assignee_name
            FROM tickets t
            LEFT JOIN staff a ON a.id = t.assignee_id
            LEFT JOIN assets ast ON ast.id = t.asset_id
@@ -445,7 +445,7 @@ def board_data(
     rows = conn.execute(
         """SELECT t.id, t.code, t.status, t.location, t.device, t.fault_type,
                   t.contact_name, t.contact_phone, t.expect_time, t.created_at,
-                  t.accepted_at, t.started_at, a.name AS assignee_name
+                  t.accepted_at, t.started_at, COALESCE(a.name, t.archived_assignee) AS assignee_name
            FROM tickets t LEFT JOIN staff a ON a.id = t.assignee_id
            WHERE t.status IN ('pending', 'accepted', 'processing')
            ORDER BY t.id DESC"""
@@ -492,7 +492,7 @@ def board_data(
     all_rows = conn.execute(
         """SELECT t.id, t.code, t.status, t.location, t.device, t.fault_type,
                   t.contact_name, t.contact_phone, t.expect_time, t.created_at,
-                  a.name AS assignee_name
+                  COALESCE(a.name, t.archived_assignee) AS assignee_name
            FROM tickets t LEFT JOIN staff a ON a.id = t.assignee_id
            ORDER BY t.id DESC LIMIT 200"""
     ).fetchall()

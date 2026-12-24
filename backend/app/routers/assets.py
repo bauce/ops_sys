@@ -375,7 +375,12 @@ def delete_asset(
     conn: sqlite3.Connection = Depends(get_db),
     staff: dict = Depends(require_permissions("asset.manage")),
 ):
-    conn.execute("UPDATE assets SET active = 0 WHERE id = ?", (asset_id,))
+    row = conn.execute(
+        "SELECT id FROM assets WHERE id = ? AND active = 1", (asset_id,)
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="设备不存在")
+    conn.execute("UPDATE assets SET active = 0, updated_at = ? WHERE id = ?", (now(), asset_id))
     conn.commit()
     return {"ok": True}
 

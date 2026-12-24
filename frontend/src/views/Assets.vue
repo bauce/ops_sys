@@ -251,8 +251,15 @@
         <el-form-item label="备注"><el-input v-model="form.note" type="textarea" :rows="2" /></el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="editVisible = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="save">保存</el-button>
+        <div style="display: flex; justify-content: space-between; align-items: center; width: 100%">
+          <div>
+            <el-button v-if="form.id" type="danger" plain :loading="saving" @click="remove(form)">删除</el-button>
+          </div>
+          <div>
+            <el-button @click="editVisible = false">取消</el-button>
+            <el-button type="primary" :loading="saving" @click="save">保存</el-button>
+          </div>
+        </div>
       </template>
     </el-dialog>
 
@@ -463,13 +470,17 @@ async function remove(row) {
   } catch (e) {
     return
   }
+  saving.value = true
   try {
     await api.deleteAsset(row.id)
     ElMessage.success('已删除')
     detailVisible.value = false
+    editVisible.value = false
     await load()
   } catch (e) {
     ElMessage.error(e.message)
+  } finally {
+    saving.value = false
   }
 }
 

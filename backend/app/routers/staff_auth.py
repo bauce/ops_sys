@@ -1,4 +1,5 @@
 """运维人员登录、账号管理与系统设置（含邮件配置）。"""
+import json
 import os
 import sqlite3
 
@@ -7,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from .. import auto_confirm, mailer
 from ..db import (
     available_drivers,
+    db_env_managed,
     get_db,
     get_setting,
     init_db,
@@ -279,6 +281,85 @@ def update_user(
     return {"ok": True}
 
 
+@router.delete("/users/{user_id}")
+def delete_user(
+    user_id: int,
+    conn: sqlite3.Connection = Depends(get_db),
+    staff: dict = Depends(require_permissions("user.manage")),
+):
+    row = conn.execute("SELECT * FROM staff WHERE id = ?", (user_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    _check_manage_permission(staff, row)
+    if not has_role(staff, "admin") and parse_ids(row["custom_role_ids"]):
+        raise HTTPException(status_code=403, detail="非管理员不能删除带有自定义角色的账号")
+    if user_id == staff["id"]:
+        raise HTTPException(status_code=400, detail="不能删除当前登录账号")
+    if row["username"] == "admin":
+        raise HTTPException(status_code=400, detail="不能删除系统默认管理员账号")
+
+    target_roles = parse_roles(row["roles"], row["role"])
+    if "admin" in target_roles and row["active"]:
+        other_admins = [
+            r for r in conn.execute("SELECT id, role, roles FROM staff WHERE active = 1 AND id != ?", (user_id,))
+            if "admin" in parse_roles(r["roles"], r["role"])
+        ]
+        if not other_admins:
+            raise HTTPException(status_code=400, detail="至少需要保留一个启用的系统管理员账号")
+
+    # 归档该账号在工单中的历史处理人/受理人记录，避免外键冲突并保留报表统计
+    conn.execute(
+        "UPDATE tickets SET assignee_id = NULL, archived_assignee = ?, archived_assignee_id = ?"
+        " WHERE assignee_id = ?",
+        (row["name"], user_id, user_id),
+    )
+    conn.execute(
+        "UPDATE tickets SET dispatcher_id = NULL, archived_dispatcher = ?"
+        " WHERE dispatcher_id = ?",
+        (row["name"], user_id),
+    )
+
+    # 归档该账号相关的转派记录到工单日志，再删除转派外键行
+    transfers = conn.execute(
+        """SELECT tr.*, f.name AS sender, d.name AS recipient
+           FROM transfers tr
+           JOIN staff f ON f.id = tr.from_staff_id
+           JOIN staff d ON d.id = tr.to_staff_id
+           WHERE tr.from_staff_id = ? OR tr.to_staff_id = ?""",
+        (user_id, user_id),
+    ).fetchall()
+    for tr in transfers:
+        note = f"{tr['recipient']} · {tr['status']} · {tr['note'] or ''} · {tr['resolved_at'] or ''}"
+        conn.execute(
+            "INSERT INTO ticket_logs(ticket_id, actor, action, note, created_at) VALUES(?,?,?,?,?)",
+            (tr["ticket_id"], tr["sender"], "历史转派", note, tr["created_at"]),
+        )
+    conn.execute(
+        "DELETE FROM transfers WHERE from_staff_id = ? OR to_staff_id = ?",
+        (user_id, user_id),
+    )
+
+    # 清理值班排班中的引用
+    for table in ("duty_weeks", "duty_adjustments"):
+        conn.execute(f"UPDATE {table} SET created_by = NULL WHERE created_by = ?", (user_id,))
+        for drow in conn.execute(f"SELECT id, staff_ids FROM {table}").fetchall():
+            try:
+                raw_ids = json.loads(drow["staff_ids"] or "[]")
+            except (TypeError, ValueError):
+                raw_ids = []
+            kept = [i for i in raw_ids if str(i) != str(user_id)]
+            if len(kept) != len(raw_ids):
+                conn.execute(
+                    f"UPDATE {table} SET staff_ids = ? WHERE id = ?",
+                    (json.dumps(kept), drow["id"]),
+                )
+
+    conn.execute("DELETE FROM sessions WHERE staff_id = ?", (user_id,))
+    conn.execute("DELETE FROM staff WHERE id = ?", (user_id,))
+    conn.commit()
+    return {"ok": True}
+
+
 @router.get("/settings")
 def get_settings(
     conn: sqlite3.Connection = Depends(get_db),
@@ -338,6 +419,8 @@ def update_database_settings(
     payload: dict,
     admin: dict = Depends(require_roles("admin")),
 ):
+    if db_env_managed():
+        raise HTTPException(409, "当前数据库由环境变量管理，请修改部署配置后重启")
     if payload.get("reset"):
         cfg = reset_db_config()
         try:
