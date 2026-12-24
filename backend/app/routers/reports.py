@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta
 from fastapi import APIRouter, Depends
 
 from ..db import get_db
-from ..security import require_permissions
+from ..security import has_perm, require_permissions
 
 router = APIRouter(prefix="/api/staff/reports", tags=["reports"])
 
@@ -184,8 +184,8 @@ def summary(
             "cancelled": cancelled_total,
             "avg_response_hours": round(avg_response, 1),
             "avg_repair_hours": round(avg_repair, 1),
-            "avg_rating": round(rating[0] or 0, 1),
-            "rating_count": rating[1] or 0,
+            "avg_rating": round(rating[0] or 0, 1) if has_perm(staff, "ticket.confirm_result") else None,
+            "rating_count": rating[1] if has_perm(staff, "ticket.confirm_result") else None,
             "overdue_pending": overdue_pending,
             "open_total": open_total,
         },

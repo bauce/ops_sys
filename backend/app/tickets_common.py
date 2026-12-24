@@ -133,3 +133,12 @@ def ticket_detail(conn: sqlite3.Connection, ticket_id: int):
         )
     ]
     return data
+
+
+def hide_confirmation(data):
+    """保留办理状态，移除验收内容及日志中的评分、签字人和评语。"""
+    for key in ("rating", "signature", "confirm_comment", "confirm_at"):
+        data.pop(key, None)
+    for log in data.get("logs", []):
+        if "确认完成" in log["action"]:
+            log.update(actor="", action="已完成", note="")

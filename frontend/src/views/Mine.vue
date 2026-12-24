@@ -10,9 +10,9 @@
 
     <div class="pub-wrap">
       <div class="pub-card">
-        <h3>查询我提交过的报障</h3>
+        <h3>报障历史</h3>
         <p class="pub-hint">
-          输入报障时填写的手机号，可查询该号码在所有房间提交的报障单
+          默认显示此浏览器提交的记录。跨设备查询时，请输入报障手机号。
         </p>
         <div class="gap-8">
           <el-input
@@ -29,12 +29,12 @@
         </div>
         <div v-if="activePhone" class="tail-note">
           正在查看手机号 <b>{{ activePhone }}</b> 在所有房间的报障单
-          <el-button link type="primary" size="small" @click="reset">清除</el-button>
+          <el-button link type="primary" size="small" @click="reset">返回本机记录</el-button>
         </div>
       </div>
 
       <div class="flex-between" style="margin: 16px 2px 10px">
-        <div class="muted" style="font-size: 13px">共 {{ items.length }} 张报障单</div>
+        <div class="muted" style="font-size: 13px">{{ activePhone ? "查询结果" : "本机记录" }} · {{ items.length }} 张报障单</div>
         <el-button size="small" :loading="loading" @click="refresh">
           <el-icon><Refresh /></el-icon>&nbsp;刷新
         </el-button>
@@ -76,7 +76,7 @@
           <span class="muted mono" style="font-size: 12px">{{ item.code }}</span>
           <span class="muted" style="font-size: 12px">{{ fmtTime(item.created_at) }}</span>
         </div>
-        <div v-if="item.status === 'pending_confirm'" class="confirm-tip">
+        <div v-if="item.can_confirm" class="confirm-tip">
           维修已完成，请确认并签字
           <el-button size="small" type="primary" style="margin-left: auto" @click.stop="openConfirm(item)">
             确认完成
@@ -174,14 +174,8 @@ function normalizePhone(value) {
 }
 
 onMounted(() => {
-  const saved = (localStorage.getItem(PHONE_KEY) || '').trim()
-  const norm = normalizePhone(saved)
-  if (/^\d{7,20}$/.test(norm)) {
-    phone.value = saved
-    doLookup()
-  } else {
-    loadMine()
-  }
+  loadMine()
+  phone.value = (localStorage.getItem(PHONE_KEY) || '').trim()
 })
 
 async function loadMine() {

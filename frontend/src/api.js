@@ -75,13 +75,14 @@ export const api = {
   saveDatabaseSettings: (data) => req('/api/staff/settings/database', { method: 'PUT', body: data }),
 
   // ---------- 工单 ----------
+  notifications: (before) => req('/api/staff/tickets/notifications', { params: { before } }),
   tickets: (params) => req('/api/staff/tickets', { params }),
   ticket: (id) => req(`/api/staff/tickets/${id}`),
   acceptTicket: (id, assignee_id) => req(`/api/staff/tickets/${id}/accept`, { method: 'POST', body: { assignee_id } }),
   assignTicket: (id, assignee_id) => req(`/api/staff/tickets/${id}/assign`, { method: 'POST', body: { assignee_id } }),
   startTicket: (id) => req(`/api/staff/tickets/${id}/start`, { method: 'POST', body: {} }),
   finishTicket: (id, data) => req(`/api/staff/tickets/${id}/finish`, { method: 'POST', body: data }),
-  confirmSelfTicket: (id, data) => req(`/api/staff/tickets/${id}/confirm`, { method: 'POST', body: data }),
+  confirmStaffTicket: (id, data) => req(`/api/staff/tickets/${id}/confirm`, { method: 'POST', body: data }),
   closeTicket: (id, reason) => req(`/api/staff/tickets/${id}/close`, { method: 'POST', body: { reason } }),
   overview: () => req('/api/staff/tickets/stats/overview'),
   reportSummary: (period, anchor) => req('/api/staff/reports/summary', { params: { period, anchor } }),
@@ -127,7 +128,7 @@ export const api = {
 
   // ---------- 物资 ----------
   materials: (params) => req('/api/staff/materials', { params }),
-  importMaterials: (content) => req('/api/staff/materials/import', { method: 'POST', body: { content } }),
+  importMaterials: (content, filename) => req('/api/staff/materials/import', { method: 'POST', body: { content, filename } }),
   materialOptions: () => req('/api/staff/materials/options'),
   createMaterial: (data) => req('/api/staff/materials', { method: 'POST', body: data }),
   updateMaterial: (id, data) => req(`/api/staff/materials/${id}`, { method: 'PUT', body: data }),

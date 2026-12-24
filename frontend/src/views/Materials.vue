@@ -5,13 +5,14 @@
         <h2 class="page-title">物资管理</h2>
         <div class="page-sub">维修备件台账 · 按分类自动编号 · 入库 / 领用自动扣减</div>
       </div>
-      <div class="gap-8">
+      <div class="gap-8" style="flex-wrap: wrap">
         <el-input v-model="keyword" placeholder="搜索名称 / 编号 / 规格" :prefix-icon="Search" clearable style="width: 210px" @keyup.enter="load" @clear="load" />
         <el-select v-model="category" placeholder="全部分类" clearable style="width: 130px" @change="load">
           <el-option v-for="c in categoryList" :key="c.id" :label="`${c.name}（${c.prefix}）`" :value="c.name" />
         </el-select>
         <el-button :icon="Refresh" @click="load">刷新</el-button>
         <template v-if="isManager">
+          <el-button :icon="Download" @click="exportLedger">导出 Excel</el-button>
           <el-button :icon="Upload" @click="openImport">批量导入</el-button>
           <el-button type="primary" :icon="Plus" @click="openEdit()">新增物资</el-button>
         </template>
@@ -96,7 +97,7 @@
     </div>
 
     <!-- 新增/编辑物资 -->
-    <el-dialog v-model="editVisible" :title="form.id ? '编辑物资' : '新增物资'" width="560px" align-center>
+    <el-dialog v-model="editVisible" :title="form.id ? '编辑物资' : '新增物资'" width="min(560px, 94vw)" align-center>
       <el-form label-position="top">
         <el-row :gutter="12">
           <el-col :span="12">
@@ -196,7 +197,7 @@
     </el-dialog>
 
     <!-- 批量导入 -->
-    <el-dialog v-model="importVisible" title="批量导入物资" width="560px" align-center>
+    <el-dialog v-model="importVisible" title="批量导入物资" width="min(560px, 94vw)" align-center>
       <el-steps :active="importStep" simple style="margin-bottom: 16px">
         <el-step title="下载模板" />
         <el-step title="填写并上传" />
@@ -205,25 +206,25 @@
 
       <el-alert type="info" :closable="false" style="margin-bottom: 12px; border-radius: 8px">
         <div style="line-height: 1.9; font-size: 12.5px">
-          1. 下载模板，按列填写：名称、分类、规格、单位、初始库存、预警库存、存放位置、单价、备注<br />
+          1. 下载模板，按列填写：名称、分类、规格、单位、初始库存、预警库存、存放位置、单价、备注、计量方式（数量或次数）<br />
           2. 分类必须是系统中已有的分类：{{ categoryList.map((c) => c.name).join('、') || '请先在系统设置中添加' }}<br />
           3. 物资编号会按分类前缀自动生成，无需填写
         </div>
       </el-alert>
 
       <div class="gap-8" style="margin-bottom: 14px">
-        <el-button :icon="Download" @click="downloadTemplate">下载导入模板（CSV）</el-button>
-        <span class="muted" style="font-size: 12px">用 Excel 打开填写后另存为 CSV</span>
+        <el-button :icon="Download" @click="downloadTemplate('xlsx')">下载 Excel 模板</el-button>
+        <el-button link type="primary" @click="downloadTemplate('csv')">下载 CSV 模板</el-button>
       </div>
 
       <input
         ref="fileInput"
         type="file"
-        accept=".csv,text/csv"
+        accept=".xlsx,.csv,text/csv"
         style="display: none"
         @change="onFile"
       />
-      <el-button :icon="Upload" @click="fileInput?.click()">选择 CSV 文件</el-button>
+      <el-button :icon="Upload" @click="fileInput?.click()">选择 Excel 或 CSV 文件</el-button>
       <span v-if="importFileName" class="muted" style="font-size: 12.5px; margin-left: 8px">
         {{ importFileName }}
       </span>
@@ -488,13 +489,19 @@ function openImport() {
   loadCategories()
 }
 
-function downloadTemplate() {
-  window.open('/api/staff/materials/template.csv', '_blank')
+function exportLedger() {
+  const filters = new URLSearchParams({ keyword: keyword.value || '', category: category.value || '' })
+  window.location.assign('/api/staff/materials/export.xlsx?' + filters)
+}
+
+function downloadTemplate(ext) {
+  window.open('/api/staff/materials/template.' + ext, '_blank')
 }
 
 function onFile(event) {
   const file = event.target.files?.[0]
   if (!file) return
+  event.target.value = ''
   importFileName.value = file.name
   const reader = new FileReader()
   reader.onload = () => {
@@ -502,13 +509,14 @@ function onFile(event) {
     importResult.value = null
     importStep.value = 1
   }
-  reader.readAsText(file, 'utf-8')
+  if (file.name.toLowerCase().endsWith('.xlsx')) reader.readAsDataURL(file)
+  else reader.readAsText(file, 'utf-8')
 }
 
 async function doImport() {
   submitting.value = true
   try {
-    const res = await api.importMaterials(importContent.value)
+    const res = await api.importMaterials(importContent.value, importFileName.value)
     importResult.value = res
     importStep.value = 2
     ElMessage.success(`成功导入 ${res.created} 条`)

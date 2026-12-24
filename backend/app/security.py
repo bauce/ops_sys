@@ -193,10 +193,6 @@ def reporter_identity(
             (sha256(token), now(), now()),
         )
         conn.commit()
-        response.set_cookie(
-            COOKIE_REPORTER, token, max_age=REPORTER_DAYS * 86400,
-            httponly=True, samesite="lax", path="/",
-        )
         row = conn.execute(
             "SELECT * FROM reporters WHERE token_hash = ?", (sha256(token),)
         ).fetchone()
@@ -205,4 +201,9 @@ def reporter_identity(
             "UPDATE reporters SET last_seen = ? WHERE id = ?", (now(), row["id"])
         )
         conn.commit()
+    response.set_cookie(
+        COOKIE_REPORTER, token, max_age=REPORTER_DAYS * 86400,
+        httponly=True, samesite="lax", path="/", secure=request.url.scheme == "https",
+    )
+    response.headers["Cache-Control"] = "private, no-store"
     return dict(row)

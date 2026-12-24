@@ -36,7 +36,7 @@
         <div class="stat-value">{{ (stats.counts.accepted || 0) + (stats.counts.processing || 0) }}<small>单</small></div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">待用户确认</div>
+        <div class="stat-label">待确认</div>
         <div class="stat-value">{{ stats.counts.pending_confirm || 0 }}<small>单</small></div>
       </div>
       <div class="stat-card">
@@ -51,7 +51,7 @@
         <div class="stat-label">平均处理时长</div>
         <div class="stat-value">{{ stats.avg_hours }}<small>小时</small></div>
       </div>
-      <div class="stat-card">
+      <div v-if="stats.avg_rating != null" class="stat-card">
         <div class="stat-label">服务评分</div>
         <div class="stat-value">{{ stats.avg_rating || '—' }}<small>/ 5</small></div>
       </div>
@@ -453,7 +453,7 @@ import { canDispatch as canDispatchRole, shortTime } from '../utils'
 
 const router = useRouter()
 const stats = ref({
-  counts: {}, today_new: 0, week_done: 0, avg_hours: 0, avg_rating: 0,
+  counts: {}, today_new: 0, week_done: 0, avg_hours: 0, avg_rating: null,
   low_stock: 0, top_rooms: [], fault_types: [],
 })
 const pending = ref([])

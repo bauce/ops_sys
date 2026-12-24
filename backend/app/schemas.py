@@ -110,6 +110,7 @@ class StockIn(BaseModel):
 
 class ImportIn(BaseModel):
     content: str
+    filename: str = ""
 
 
 class StaffIn(BaseModel):

@@ -1,5 +1,7 @@
 """物资（特资）管理：台账、分类编号、入库、出库、流水、模板导入。"""
+import base64
 import csv
+import math
 import io
 import sqlite3
 from typing import Optional
@@ -8,13 +10,15 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 
 from ..db import get_db, next_material_code, now
 from ..schemas import ImportIn, MaterialIn, MaterialUpdate, StockIn
+from ..spreadsheet import excel_rows, export_sheet
 from ..security import current_staff, require_permissions
 
 router = APIRouter(prefix="/api/staff", tags=["materials"])
 
 MANAGER_ROLES = ("admin", "dispatcher")
 
-CSV_HEADERS = ["名称", "分类", "规格", "单位", "初始库存", "预警库存", "存放位置", "单价", "备注"]
+CSV_HEADERS = ["名称", "分类", "规格", "单位", "初始库存", "预警库存", "存放位置", "单价", "备注", "计量方式"]
+EXAMPLE = ["示例-六类网线", "线材", "超六类 305米/箱", "箱", "10", "3", "机房A柜", "680", "示例行，导入前请删除", "数量"]
 
 
 @router.get("/categories")
@@ -104,17 +108,7 @@ def delete_category(
     return {"ok": True}
 
 
-@router.get("/materials")
-def list_materials(
-    keyword: str = "",
-    category: str = "",
-    category_id: int = 0,
-    low_only: int = 0,
-    page: int = 1,
-    page_size: int = 50,
-    conn: sqlite3.Connection = Depends(get_db),
-    staff: dict = Depends(current_staff),
-):
+def _filters(keyword, category, category_id, low_only):
     where, params = ["active = 1"], []
     if keyword:
         kw = f"%{keyword.strip()}%"
@@ -128,6 +122,40 @@ def list_materials(
         params.append(category_id)
     if low_only:
         where.append("stock <= warn_stock")
+    return where, params
+
+
+@router.get("/materials/export.xlsx")
+def export_materials(
+    keyword: str = "",
+    category: str = "",
+    category_id: int = 0,
+    low_only: int = 0,
+    conn: sqlite3.Connection = Depends(get_db),
+    staff: dict = Depends(require_permissions("material.manage", "material.approve")),
+):
+    where, params = _filters(keyword, category, category_id, low_only)
+    columns = {"编号": "code", "名称": "name", "分类": "category", "规格": "spec", "单位": "unit",
+               "计量方式": "mode_label", "当前库存": "stock", "预警库存": "warn_stock",
+               "存放位置": "location", "单价": "unit_price", "备注": "remark"}
+    rows = conn.execute(
+        "SELECT *, CASE WHEN measure_mode='usage' THEN '次数' ELSE '数量' END AS mode_label "
+        "FROM materials WHERE " + " AND ".join(where) + " ORDER BY category_id, code", params)
+    return export_sheet("物资台账", columns, rows)
+
+
+@router.get("/materials")
+def list_materials(
+    keyword: str = "",
+    category: str = "",
+    category_id: int = 0,
+    low_only: int = 0,
+    page: int = 1,
+    page_size: int = 50,
+    conn: sqlite3.Connection = Depends(get_db),
+    staff: dict = Depends(current_staff),
+):
+    where, params = _filters(keyword, category, category_id, low_only)
     total = conn.execute(
         "SELECT COUNT(*) FROM materials WHERE " + " AND ".join(where), params
     ).fetchone()[0]
@@ -162,6 +190,11 @@ def material_options(
     return {"items": [dict(r) for r in rows]}
 
 
+@router.get("/materials/template.xlsx")
+def material_excel_template(staff: dict = Depends(current_staff)):
+    return export_sheet("物资导入模板", {h: h for h in CSV_HEADERS}, [dict(zip(CSV_HEADERS, EXAMPLE))])
+
+
 @router.get("/materials/template.csv")
 def download_template(
     conn: sqlite3.Connection = Depends(get_db),
@@ -170,7 +203,7 @@ def download_template(
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(CSV_HEADERS)
-    writer.writerow(["示例-六类网线", "线材", "超六类 305米/箱", "箱", "10", "3", "机房A柜", "680", "示例行，导入前请删除"])
+    writer.writerow(EXAMPLE)
     content = "\ufeff" + buf.getvalue()
     return Response(
         content=content.encode("utf-8"),
@@ -190,8 +223,16 @@ def import_materials(
     text = (payload.content or "").lstrip("\ufeff")
     if not text.strip():
         raise HTTPException(status_code=400, detail="文件内容为空")
-    reader = csv.reader(io.StringIO(text))
-    rows = list(reader)
+    if payload.filename.lower().endswith(".xlsx"):
+        try:
+            raw = base64.b64decode(text.split(",")[-1], validate=True)
+        except ValueError as exc:
+            raise HTTPException(400, "Excel 文件编码错误") from exc
+        rows = excel_rows(raw)
+    else:
+        rows = list(csv.reader(io.StringIO(text)))
+    if len(rows) > 501:
+        raise HTTPException(400, "单次最多导入 500 行")
     if not rows:
         raise HTTPException(status_code=400, detail="文件内容为空")
 
@@ -216,9 +257,6 @@ def import_materials(
     for line_no, row in enumerate(rows[1:], start=2):
         if not row or not any(cell.strip() for cell in row):
             continue
-        if len(rows) > 502:
-            errors.append({"line": line_no, "message": "单次最多导入 500 行"})
-            break
 
         def cell(name):
             i = index.get(name)
@@ -226,7 +264,10 @@ def import_materials(
 
         name = cell("名称")
         category_name = cell("分类")
-        if not name or name.startswith("示例-"):
+        if not name:
+            errors.append({"line": line_no, "message": "名称不能为空"})
+            continue
+        if name.startswith("示例-"):
             continue
         cat = cats.get(category_name)
         if not cat:
@@ -242,13 +283,25 @@ def import_materials(
             errors.append({"line": line_no, "message": "库存 / 预警 / 单价必须是数字"})
             continue
 
+        if not all(math.isfinite(n) and n >= 0 for n in (stock, warn, price)):
+            errors.append({"line": line_no, "message": "库存、预警和单价须为非负有限数字"})
+            continue
+        mode = cell("计量方式") or "数量"
+        if mode not in ("数量", "用量", "次数"):
+            errors.append({"line": line_no, "message": "计量方式请填数量或次数"})
+            continue
+        usage = mode != "数量"
+        if usage and not (stock.is_integer() and warn.is_integer()):
+            errors.append({"line": line_no, "message": "按次数计量时库存和预警须为整数"})
+            continue
         code = next_material_code(conn, cat["prefix"])
         cur = conn.execute(
-            """INSERT INTO materials(code,name,category,category_id,spec,unit,stock,
+            """INSERT INTO materials(code,name,category,category_id,spec,unit,measure_mode,stock,
                    warn_stock,location,unit_price,remark,active,created_at,updated_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?)""",
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)""",
             (
-                code, name, cat["name"], cat["id"], cell("规格"), cell("单位") or "个",
+                code, name, cat["name"], cat["id"], cell("规格"),
+                "次" if usage else (cell("单位") or "个"), "usage" if usage else "quantity",
                 stock, warn, cell("存放位置"), price, cell("备注"), ts, ts,
             ),
         )

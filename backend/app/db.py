@@ -1548,11 +1548,20 @@ def migrate(conn: CompatConnection) -> None:
             "INSERT INTO custom_roles(name,permissions,active,created_at) VALUES(?,?,1,?)",
             (
                 "运维组长",
-                "ticket.view,ticket.dispatch,material.view,material.manage,material.approve,"
+                "ticket.view,ticket.dispatch,ticket.self_confirm,ticket.phone_confirm,ticket.confirm_result,material.view,material.manage,material.approve,"
                 "asset.view,asset.manage,asset.password,room.manage,duty.manage,report.view",
                 now(),
             ),
         )
+    # 仅升级一次，后续保留管理员对组长权限的调整。
+    if not setting_exists(conn, "migration:lead_confirmation_v1"):
+        lead = conn.execute("SELECT id, permissions FROM custom_roles WHERE name=?", ("运维组长",)).fetchone()
+        if lead:
+            permissions = set(filter(None, (lead["permissions"] or "").split(",")))
+            permissions.update(("ticket.self_confirm", "ticket.phone_confirm", "ticket.confirm_result"))
+            conn.execute("UPDATE custom_roles SET permissions=? WHERE id=?",
+                         (",".join(sorted(permissions)), lead["id"]))
+        init_setting(conn, "migration:lead_confirmation_v1", "1")
     conn.execute("UPDATE staff SET roles = role WHERE roles IS NULL OR roles = ''")
     for key, value in (("sla_pending_minutes", "15"), ("sla_accept_minutes", "60"),
                        ("sla_processing_hours", "4")):

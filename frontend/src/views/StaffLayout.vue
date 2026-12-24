@@ -56,6 +56,7 @@
           <div class="crumb">{{ pageTitle }}</div>
         </div>
         <div class="topbar-right">
+          <ticket-notifications />
           <el-tag v-if="auth.staff?.on_duty && !hasRole(auth.staff, 'dispatcher') && !hasRole(auth.staff, 'admin')" size="small" effect="dark" type="warning">
             值班受理中
           </el-tag>
@@ -73,6 +74,7 @@
 </template>
 
 <script setup>
+import TicketNotifications from '../components/TicketNotifications.vue'
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'

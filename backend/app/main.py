@@ -2,6 +2,8 @@
 
 启动：.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
 """
+import asyncio
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -9,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
+from .auto_confirm import run_auto_confirm
 from .db import DATA_DIR, init_db
 from .test_mode import is_test_mode
 from .test_seed import maybe_seed_test_data
@@ -17,7 +20,22 @@ from .routers import assets, config, duty, materials, public, reports, rooms, st
 BASE_DIR = Path(__file__).resolve().parent.parent
 DIST_DIR = BASE_DIR.parent / "frontend" / "dist"
 
-app = FastAPI(title="信息化运维管理系统", docs_url="/api/docs", openapi_url="/api/openapi.json")
+@asynccontextmanager
+async def lifespan(app):
+    init_db()
+    if is_test_mode():
+        print("[WARN] OPS_TEST_MODE=1：已启用免密登录，仅限测试环境使用！")
+    maybe_seed_test_data()
+    stop = asyncio.Event()
+    worker = asyncio.create_task(run_auto_confirm(stop))
+    try:
+        yield
+    finally:
+        stop.set()
+        await worker
+
+
+app = FastAPI(lifespan=lifespan, title="信息化运维管理系统", docs_url="/api/docs", openapi_url="/api/openapi.json")
 
 app.add_middleware(
     CORSMiddleware,
@@ -42,14 +60,6 @@ app.include_router(assets.router)
 app.include_router(config.router)
 app.include_router(duty.router)
 app.include_router(rooms.print_router)
-
-
-@app.on_event("startup")
-def _startup() -> None:
-    init_db()
-    if is_test_mode():
-        print("[WARN] OPS_TEST_MODE=1：已启用免密登录，仅限测试环境使用！")
-    maybe_seed_test_data()
 
 
 @app.get("/api/health")

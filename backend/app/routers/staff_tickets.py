@@ -27,7 +27,7 @@ from ..tickets_common import (
     add_log,
     gen_code,
     staff_actor,
-    ticket_detail,
+    ticket_detail, hide_confirmation,
 )
 
 router = APIRouter(prefix="/api/staff/tickets", tags=["staff-tickets"])
@@ -106,6 +106,8 @@ def list_tickets(
     for r in rows:
         d = dict(r)
         d["status_text"] = STATUS_TEXT.get(d["status"], d["status"])
+        if not has_perm(staff, "ticket.confirm_result"):
+            hide_confirmation(d)
         items.append(d)
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
@@ -172,8 +174,8 @@ def stats_overview(
         "today_new": today_new,
         "week_done": week_done,
         "avg_hours": round(avg_hours or 0, 1),
-        "avg_rating": round(rating[0] or 0, 1),
-        "rating_count": rating[1],
+        "avg_rating": round(rating[0] or 0, 1) if has_perm(staff, "ticket.confirm_result") else None,
+        "rating_count": rating[1] if has_perm(staff, "ticket.confirm_result") else None,
         "low_stock": low_stock,
         "top_rooms": top_rooms,
         "fault_types": fault_types,
@@ -522,6 +524,32 @@ def board_data(
     }
 
 
+@router.get("/notifications")
+def notifications(before: int = 0, conn: sqlite3.Connection = Depends(get_db),
+                  staff: dict = Depends(current_staff)):
+    """仅返回办理动态，不包含联系方式、评价和日志备注。"""
+    where, params = [], []
+    if not has_perm(staff, "ticket.view"):
+        where.append("(t.assignee_id=? OR t.dispatcher_id=?)")
+        params.extend([staff["id"], staff["id"]])
+    if before:
+        where.append("l.id < ?")
+        params.append(before)
+    rows = conn.execute(
+        "SELECT l.id, l.ticket_id, l.action, l.created_at, t.code, t.device, t.status, t.source "
+        "FROM ticket_logs l JOIN tickets t ON t.id=l.ticket_id "
+        + ("WHERE " + " AND ".join(where) if where else "")
+        + " ORDER BY l.id DESC LIMIT 31", params).fetchall()
+    items = []
+    for row in rows[:30]:
+        item = dict(row)
+        item["status_text"] = STATUS_TEXT.get(item["status"], item["status"])
+        if "确认完成" in item["action"]:
+            item["action"] = "已完成"
+        items.append(item)
+    return {"items": items, "more": len(rows) > 30}
+
+
 @router.get("/{ticket_id}")
 def detail(
     ticket_id: int,
@@ -531,6 +559,8 @@ def detail(
     data = ticket_detail(conn, ticket_id)
     if not data:
         raise HTTPException(status_code=404, detail="工单不存在")
+    if not has_perm(staff, "ticket.confirm_result"):
+        hide_confirmation(data)
     return data
 
 
@@ -583,11 +613,13 @@ def assign(
         raise HTTPException(status_code=400, detail="处理人不存在")
     ts = now()
     new_status = "accepted" if t["status"] == "pending" else t["status"]
-    conn.execute(
+    result = conn.execute(
         "UPDATE tickets SET assignee_id = ?, status = ?, dispatcher_id = COALESCE(dispatcher_id, ?),"
-        " accepted_at = COALESCE(accepted_at, ?), updated_at = ? WHERE id = ?",
-        (row["id"], new_status, staff["id"], ts, ts, ticket_id),
+        " accepted_at = COALESCE(accepted_at, ?), updated_at = ? WHERE id = ? AND status=?",
+        (row["id"], new_status, staff["id"], ts, ts, ticket_id, t["status"]),
     )
+    if result.rowcount != 1:
+        raise HTTPException(409, "工单状态已变更，请刷新")
     conn.execute(
         "UPDATE transfers SET status = 'cancelled', resolved_at = ?"
         " WHERE ticket_id = ? AND status = 'pending'",
@@ -739,19 +771,16 @@ def finish(
 
 
 @router.post("/{ticket_id}/confirm")
-def confirm_self_ticket(
+def confirm_staff_ticket(
     ticket_id: int,
     payload: ConfirmIn,
     conn: sqlite3.Connection = Depends(get_db),
-    staff: dict = Depends(require_permissions("ticket.self_confirm")),
+    staff: dict = Depends(current_staff),
 ):
-    """后台确认自主报障工单完成（需 ticket.self_confirm 权限）。"""
     t = _get_ticket(conn, ticket_id)
-    if t["source"] != "self":
-        raise HTTPException(
-            status_code=400,
-            detail="仅自主报障工单支持后台确认，普通报障请由报障人确认",
-        )
+    source = t["source"]
+    if source not in ("self", "phone") or not has_perm(staff, f"ticket.{source}_confirm"):
+        raise HTTPException(status_code=403, detail="无权确认该来源的工单")
     if t["status"] == "confirmed":
         raise HTTPException(status_code=400, detail="该工单已确认")
     if t["status"] != "pending_confirm":
@@ -767,13 +796,16 @@ def confirm_self_ticket(
     rating = max(1, min(5, int(payload.rating)))
     comment = (payload.comment or "").strip()
     ts = now()
-    conn.execute(
+    result = conn.execute(
         "UPDATE tickets SET status='confirmed', confirm_at=?, rating=?,"
-        " confirm_comment=?, signature=?, updated_at=? WHERE id=?",
+        " confirm_comment=?, signature=?, updated_at=? WHERE id=? AND status='pending_confirm' ",
         (ts, rating, comment, signature, ts, ticket_id),
     )
+    if result.rowcount != 1:
+        raise HTTPException(status_code=409, detail="工单状态已变更，请刷新")
+    label = "自主报障" if source == "self" else "电话报障"
     note = f"满意度 {rating} 星" + (f"；{comment}" if comment else "")
-    add_log(conn, ticket_id, staff_actor(staff), "后台确认完成（自主报障）", note)
+    add_log(conn, ticket_id, staff_actor(staff), f"后台确认完成（{label}）", note)
     conn.commit()
     return {"ok": True, "status": "confirmed", "status_text": "已完成"}
 
@@ -792,10 +824,12 @@ def close(
     if not reason:
         raise HTTPException(status_code=400, detail="请填写关闭原因")
     ts = now()
-    conn.execute(
-        "UPDATE tickets SET status='cancelled', solve_note=?, updated_at=? WHERE id=?",
-        (reason, ts, ticket_id),
+    result = conn.execute(
+        "UPDATE tickets SET status='cancelled', solve_note=?, updated_at=? WHERE id=? AND status=?",
+        (reason, ts, ticket_id, t["status"]),
     )
+    if result.rowcount != 1:
+        raise HTTPException(409, "工单状态已变更，请刷新")
     add_log(conn, ticket_id, staff_actor(staff), "关闭工单", reason)
     conn.commit()
     return {"ok": True}

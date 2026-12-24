@@ -78,10 +78,10 @@
           <template #default="{ row }">
             <el-button link type="primary" @click.stop="openTicket(row)">详情</el-button>
             <el-button
-              v-if="row.status === 'pending_confirm' && row.source === 'self' && canSelfConfirm"
+              v-if="row.status === 'pending_confirm' && canConfirm(row)"
               link
               type="success"
-              @click.stop="openSelfConfirm(row)"
+              @click.stop="openStaffConfirm(row)"
             >确认</el-button>
           </template>
         </el-table-column>
@@ -108,10 +108,10 @@
             <span>{{ row.assignee_name || '未指派' }} · {{ fmtTime(row.created_at) }}</span>
           </div>
           <div
-            v-if="row.status === 'pending_confirm' && row.source === 'self' && canSelfConfirm"
+            v-if="row.status === 'pending_confirm' && canConfirm(row)"
             style="margin-top: 8px; display: flex; justify-content: flex-end"
           >
-            <el-button size="small" type="success" @click.stop="openSelfConfirm(row)">确认完成</el-button>
+            <el-button size="small" type="success" @click.stop="openStaffConfirm(row)">确认完成</el-button>
           </div>
         </div>
         <div v-if="!items.length && !loading" class="empty-hint">没有符合条件的工单</div>
@@ -341,10 +341,10 @@
             <el-button v-if="canDispatch" type="danger" plain @click="closeVisible = true">关闭工单</el-button>
           </template>
           <template v-else-if="detail.status === 'pending_confirm'">
-            <template v-if="detail.source === 'self'">
-              <el-button v-if="canSelfConfirm" type="primary" @click="openSelfConfirm(detail)">确认完成</el-button>
+            <template v-if="['self', 'phone'].includes(detail.source)">
+              <el-button v-if="canConfirm(detail)" type="primary" @click="openStaffConfirm(detail)">确认完成</el-button>
               <span v-else class="muted" style="font-size: 13px">
-                ⏳ 自主报障待确认（需「自主报障确认」权限人员确认）
+                等待具备{{ detail.source === 'phone' ? '电话' : '自主' }}报障确认权限的人员验收
               </span>
               <el-button v-if="canDispatch" type="danger" plain @click="closeVisible = true">关闭工单</el-button>
             </template>
@@ -413,7 +413,7 @@
             :rows="3"
             maxlength="500"
             show-word-limit
-            placeholder="说明处理过程与结果，提交后由报障人确认"
+            placeholder="说明处理过程与结果，提交后等待验收"
           />
         </el-form-item>
 
@@ -514,8 +514,8 @@
       </template>
     </el-dialog>
 
-    <!-- 确认自主报障完成 -->
-    <el-dialog v-model="confirmVisible" title="确认自主报障完成" width="min(480px, 94vw)" align-center>
+    <!-- 确认工单完成 -->
+    <el-dialog v-model="confirmVisible" title="确认工单完成" width="min(480px, 94vw)" align-center>
       <div v-if="confirmTarget" class="finish-summary" style="flex-direction: column; align-items: flex-start; gap: 3px">
         <div>
           <span class="mono">{{ confirmTarget.code }}</span>
@@ -550,7 +550,7 @@
       </el-form>
       <template #footer>
         <el-button @click="confirmVisible = false">取消</el-button>
-        <el-button type="primary" :loading="submitting" @click="doSelfConfirm">确认完成</el-button>
+        <el-button type="primary" :loading="submitting" @click="doStaffConfirm">确认完成</el-button>
       </template>
     </el-dialog>
 
@@ -566,7 +566,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Close, Delete, Plus, Refresh, Search } from '@element-plus/icons-vue'
@@ -621,7 +621,9 @@ const confirmKey = ref(0)
 const submitting = ref(false)
 
 const canDispatch = computed(() => canDispatchRole(auth.staff))
-const canSelfConfirm = computed(() => can(auth.staff, 'ticket.self_confirm'))
+function canConfirm(ticket) {
+  return ['self', 'phone'].includes(ticket.source) && can(auth.staff, `ticket.${ticket.source}_confirm`)
+}
 const canHandle = computed(() => {
   if (!detail.value || !auth.staff) return false
   if (can(auth.staff, 'ticket.dispatch')) return true
@@ -631,6 +633,11 @@ const canHandle = computed(() => {
 onMounted(async () => {
   await Promise.all([loadList(), loadOptions()])
   if (route.query.open) openTicket({ id: Number(route.query.open) })
+})
+
+watch(() => route.fullPath, () => {
+  const id = route.query.open
+  if (id) openTicket({ id: Number(id) })
 })
 
 async function loadOptions() {
@@ -840,7 +847,7 @@ async function doFinish() {
       materials,
       extra_materials,
     })
-    ElMessage.success('处理结果已提交，等待报障人确认')
+    ElMessage.success('处理结果已提交，等待验收')
     finishVisible.value = false
     await Promise.all([refreshDetail(), loadList(), loadOptions()])
   } catch (e) {
@@ -850,7 +857,7 @@ async function doFinish() {
   }
 }
 
-function openSelfConfirm(target) {
+function openStaffConfirm(target) {
   confirmTarget.value = target
   confirmForm.rating = 5
   confirmForm.comment = ''
@@ -858,12 +865,12 @@ function openSelfConfirm(target) {
   confirmVisible.value = true
 }
 
-async function doSelfConfirm() {
+async function doStaffConfirm() {
   if (!confirmTarget.value) return
   const signature = confirmSignRef.value?.toDataURL() || ''
   submitting.value = true
   try {
-    await api.confirmSelfTicket(confirmTarget.value.id, {
+    await api.confirmStaffTicket(confirmTarget.value.id, {
       rating: confirmForm.rating,
       comment: confirmForm.comment,
       signature,

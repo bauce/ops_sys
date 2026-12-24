@@ -124,6 +124,22 @@
         </div>
       </el-tab-pane>
 
+      <el-tab-pane v-if="isAdmin" label="工单确认" name="confirmation">
+        <div class="section-card">
+          <div class="card-title">扫码报障自动确认</div>
+          <p class="muted">从运维人员提交处理结果时起计时。超时后系统自动结单，保留原处理说明，追加自动确认原因，不代填评分和签名。</p>
+          <div class="gap-8" style="flex-wrap: wrap; margin: 18px 0">
+            <label for="confirm-hours">等待时限</label>
+            <el-input-number id="confirm-hours" v-model="confirmHours" :min="0" :max="8760" :precision="0" :disabled="!settingsReady" />
+            <span>小时</span>
+            <el-button type="primary" :loading="saving" :disabled="!settingsReady || confirmHours == null" @click="saveConfirmation">保存</el-button>
+          </div>
+          <p class="muted">默认 72 小时，设为 0 关闭。电话和自主报障仍需授权人员确认。</p>
+          <el-alert v-if="confirmHours > 0" type="warning" :closable="false" show-icon
+                    title="时限适用于已有待确认扫码工单。系统每分钟检查一次，已超时的工单将在下次检查时自动完成。" />
+        </div>
+      </el-tab-pane>
+
       <!-- 二维码地址 -->
       <el-tab-pane v-if="isAdmin" label="二维码地址" name="basic">
         <div class="section-card">
@@ -441,7 +457,7 @@
             :closable="false"
             show-icon
             style="margin-bottom: 12px; border-radius: 8px"
-            title="自定义角色可自由勾选权限，并分配给账号；内置的受理员、工程师也可在上方直接调整权限。例如「运维组长」= 受理派单 + 物资核审 + 资产管理员。"
+            title="自定义角色可自由勾选权限，并分配给账号；内置的受理员、工程师也可在上方直接调整权限。「运维组长」默认可以查看确认结果、确认自主报障和电话报障，三项权限可分别调整。"
           />
           <el-table :data="customRoles" v-loading="rolesLoading">
             <el-table-column prop="name" label="角色名称" width="150" />
@@ -646,6 +662,8 @@ const categoryVisible = ref(false)
 const categoryForm = reactive({ id: null, name: '', prefix: '' })
 
 const baseUrl = ref('')
+const confirmHours = ref()
+const settingsReady = ref(false)
 const saving = ref(false)
 const users = ref([])
 const loading = ref(false)
@@ -846,8 +864,23 @@ async function loadSettings() {
   try {
     const s = await api.settings()
     baseUrl.value = s.public_base_url
+    confirmHours.value = s.auto_confirm_hours
+    settingsReady.value = true
   } catch (e) {
     ElMessage.error(e.message)
+  }
+}
+
+async function saveConfirmation() {
+  saving.value = true
+  try {
+    const res = await api.saveSettings({ auto_confirm_hours: confirmHours.value })
+    confirmHours.value = res.auto_confirm_hours
+    ElMessage.success(confirmHours.value ? '自动确认时限已保存' : '已关闭自动确认')
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    saving.value = false
   }
 }
 

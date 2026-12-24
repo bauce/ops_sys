@@ -4,7 +4,7 @@ import sqlite3
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
-from .. import mailer
+from .. import auto_confirm, mailer
 from ..db import (
     available_drivers,
     get_db,
@@ -284,7 +284,8 @@ def get_settings(
     conn: sqlite3.Connection = Depends(get_db),
     staff: dict = Depends(current_staff),
 ):
-    return {"public_base_url": get_setting(conn, "public_base_url")}
+    return {"public_base_url": get_setting(conn, "public_base_url"),
+            "auto_confirm_hours": auto_confirm.timeout_hours(conn)}
 
 
 @router.put("/settings")
@@ -293,10 +294,16 @@ def update_settings(
     conn: sqlite3.Connection = Depends(get_db),
     admin: dict = Depends(require_roles("admin")),
 ):
-    url = (payload.get("public_base_url") or "").strip().rstrip("/")
-    set_setting(conn, "public_base_url", url)
+    if auto_confirm.SETTING in payload:
+        hours = payload[auto_confirm.SETTING]
+        if type(hours) is not int or not 0 <= hours <= auto_confirm.MAX_HOURS:
+            raise HTTPException(400, f"自动确认时限须为 0 至 {auto_confirm.MAX_HOURS} 的整数小时")
+        set_setting(conn, auto_confirm.SETTING, str(hours))
+    if "public_base_url" in payload:
+        url = (payload.get("public_base_url") or "").strip().rstrip("/")
+        set_setting(conn, "public_base_url", url)
     conn.commit()
-    return {"ok": True, "public_base_url": url}
+    return {"ok": True, **get_settings(conn, admin)}
 
 
 # ---------------- 数据库配置 ----------------

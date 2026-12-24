@@ -5,10 +5,11 @@
         <h2 class="page-title">设备台账</h2>
         <div class="page-sub">资产位置 · 上架时间 · 网络信息 · 管理账号密码</div>
       </div>
-      <div class="gap-8">
+      <div class="gap-8" style="flex-wrap: wrap">
         <el-input v-model="keyword" placeholder="搜索名称 / IP / 责任人" :prefix-icon="Search" clearable style="width: 210px" @keyup.enter="reload" @clear="reload" />
         <el-button :icon="Refresh" @click="load">刷新</el-button>
         <template v-if="canManage">
+          <el-button :icon="Download" @click="exportLedger">导出 Excel</el-button>
           <el-button :icon="Upload" @click="openImport">导入</el-button>
           <el-button type="primary" :icon="Plus" @click="openEdit()">新增设备</el-button>
         </template>
@@ -138,7 +139,7 @@
                 <el-button v-if="revealedPassword !== null" link size="small" @click="copy(revealedPassword)">复制</el-button>
                 <el-button v-if="revealedPassword !== null" link size="small" @click="revealedPassword = null">隐藏</el-button>
               </template>
-              <span v-if="detail.password_set && !isAdmin" class="muted" style="font-size: 11.5px">仅管理员可查看明文</span>
+              <span v-if="detail.password_set && !isAdmin" class="muted" style="font-size: 11.5px">需要「查看设备密码」权限</span>
             </div>
           </div>
         </div>
@@ -256,12 +257,12 @@
     </el-dialog>
 
     <!-- 导入 -->
-    <el-dialog v-model="importVisible" title="批量导入设备" width="560px" align-center>
+    <el-dialog v-model="importVisible" title="批量导入设备" width="min(560px, 94vw)" align-center>
       <el-alert type="info" :closable="false" style="margin-bottom: 12px; border-radius: 8px">
         <div style="line-height: 1.9; font-size: 12.5px">
           1. 下载模板（.xlsx），按列填写后保存<br />
           2. 支持 .xlsx 与 .csv；资产编号可留空自动生成<br />
-          3. 管理密码导入后加密保存，仅管理员可查看
+          3. 管理密码导入后加密保存，导出文件不含密码
         </div>
       </el-alert>
       <div class="gap-8" style="margin-bottom: 14px">
@@ -470,6 +471,11 @@ async function remove(row) {
   } catch (e) {
     ElMessage.error(e.message)
   }
+}
+
+function exportLedger() {
+  const filters = new URLSearchParams({ keyword: keyword.value || '', category: category.value || '', status: status.value || "", room_id: roomId.value || 0 })
+  window.location.assign('/api/staff/assets/export.xlsx?' + filters)
 }
 
 function downloadTemplate() {

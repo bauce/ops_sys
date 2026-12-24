@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 
 from ..crypto import decrypt, encrypt
 from ..db import get_db, now
+from ..spreadsheet import excel_rows, export_sheet
 from ..security import current_staff, require_permissions
 
 router = APIRouter(prefix="/api/staff/assets", tags=["assets"])
@@ -80,17 +81,7 @@ def public_row(row) -> dict:
     return data
 
 
-@router.get("")
-def list_assets(
-    keyword: str = "",
-    category: str = "",
-    status: str = "",
-    room_id: int = 0,
-    page: int = 1,
-    page_size: int = 30,
-    conn: sqlite3.Connection = Depends(get_db),
-    staff: dict = Depends(current_staff),
-):
+def _filters(keyword, category, status, room_id):
     where, params = ["active = 1"], []
     if keyword:
         kw = f"%{keyword.strip()}%"
@@ -108,6 +99,39 @@ def list_assets(
     if room_id:
         where.append("room_id = ?")
         params.append(room_id)
+    return where, params
+
+
+@router.get("/export.xlsx")
+def export_assets(
+    keyword: str = "",
+    category: str = "",
+    status: str = "",
+    room_id: int = 0,
+    conn: sqlite3.Connection = Depends(get_db),
+    staff: dict = Depends(require_permissions("asset.manage")),
+):
+    where, params = _filters(keyword, category, status, room_id)
+    columns = {k: v for k, v in FIELD_MAP.items() if v != "mgmt_password"}
+    columns["详细位置"] = "location"
+    rows = conn.execute(
+        "SELECT a.*, (SELECT room_no FROM rooms WHERE id=a.room_id) AS room_hint FROM assets a WHERE "
+        + " AND ".join(where) + " ORDER BY category, code", params)
+    return export_sheet("设备台账", columns, rows)
+
+
+@router.get("")
+def list_assets(
+    keyword: str = "",
+    category: str = "",
+    status: str = "",
+    room_id: int = 0,
+    page: int = 1,
+    page_size: int = 30,
+    conn: sqlite3.Connection = Depends(get_db),
+    staff: dict = Depends(current_staff),
+):
+    where, params = _filters(keyword, category, status, room_id)
     total = conn.execute(
         "SELECT COUNT(*) FROM assets WHERE " + " AND ".join(where), params
     ).fetchone()[0]
@@ -177,7 +201,7 @@ def download_template(
         ["上架时间 / 保修到期", "格式 YYYY-MM-DD，可留空"],
         ["状态", "可选：" + "、".join(STATUSES) + "，默认在用"],
         ["资产编号", "留空则自动生成 ZC-0001 形式的编号"],
-        ["管理密码", "导入后加密保存，仅管理员可查看明文"],
+        ["管理密码", "导入后加密保存，仅有设备密码查看权限的人员可查看明文"],
         ["示例行", "请删除后再导入，避免产生假数据"],
     ]
     for row in tips:
@@ -217,11 +241,7 @@ def import_assets(
         reader = csv.reader(io.StringIO(text))
         rows = [list(r) for r in reader]
     elif filename.endswith(".xlsx") or filename.endswith(".xlsm"):
-        from openpyxl import load_workbook
-
-        wb = load_workbook(io.BytesIO(raw), data_only=True)
-        ws = wb.active
-        rows = [list(r) for r in ws.iter_rows(values_only=True)]
+        rows = excel_rows(raw)
     else:
         raise HTTPException(status_code=400, detail="仅支持 .xlsx 或 .csv 文件")
     if len(rows) < 2:

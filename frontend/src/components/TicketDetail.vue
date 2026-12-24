@@ -168,7 +168,7 @@
         撤销报障
       </el-button>
       <el-button
-        v-if="ticket.status === 'pending_confirm'"
+        v-if="ticket.can_confirm"
         type="primary"
         @click="$emit('confirm')"
       >

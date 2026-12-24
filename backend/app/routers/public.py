@@ -11,12 +11,12 @@ from ..db import get_db, now
 from ..media import MAX_PHOTOS, save_data_url
 from ..schemas import ConfirmIn, TicketCreateIn
 from ..security import reporter_identity
-from ..tickets_common import STATUS_TEXT, add_log, gen_code
+from ..tickets_common import STATUS_TEXT, add_log, gen_code, hide_confirmation
 
 router = APIRouter(prefix="/api/public", tags=["public"])
 
 PUBLIC_FIELDS = (
-    "id, code, status, location, device, fault_type, description, contact_name,"
+    "id, code, status, source, location, device, fault_type, description, contact_name,"
     " contact_phone, expect_time, photos, videos, created_at, accepted_at, started_at,"
     " finished_at, confirm_at, rating, confirm_comment, signature, fault_cause,"
     " solve_note, final_fault_type, solve_photos, extra_materials,"
@@ -99,6 +99,9 @@ def public_ticket(conn: sqlite3.Connection, row, is_owner: bool) -> dict:
             (data["id"],),
         )
     ]
+    data["can_confirm"] = data["source"] == "qr" and data["status"] == "pending_confirm"
+    if not is_owner:
+        hide_confirmation(data)
     for key in ("reporter_id", "assignee_id", "dispatcher_id"):
         data.pop(key, None)
     return data
@@ -112,7 +115,8 @@ def room_location(room) -> str:
 
 
 @router.get("/room/{qr}")
-def room_by_qr(qr: str, conn: sqlite3.Connection = Depends(get_db)):
+def room_by_qr(qr: str, conn: sqlite3.Connection = Depends(get_db),
+               reporter: dict = Depends(reporter_identity)):
     room = conn.execute(
         "SELECT id, building, floor, room_no, name, note FROM rooms"
         " WHERE qr_code = ? AND active = 1",
@@ -128,6 +132,8 @@ def room_by_qr(qr: str, conn: sqlite3.Connection = Depends(get_db)):
     return {
         "room": dict(room),
         "recent_30d": recent,
+        "history_count": conn.execute("SELECT COUNT(*) FROM tickets WHERE reporter_id=?",
+                                      (reporter["id"],)).fetchone()[0],
     }
 
 
@@ -345,6 +351,8 @@ def confirm_ticket(
     norm = normalize_phone(phone or tail)
     if not is_owner and not (norm.isdigit() and len(norm) >= 7 and norm == normalize_phone(row["contact_phone"])):
         raise HTTPException(status_code=403, detail="无权确认该工单")
+    if row["source"] != "qr":
+        raise HTTPException(status_code=403, detail="此类工单需由有权限的运维人员确认")
     if row["status"] == "confirmed":
         raise HTTPException(status_code=400, detail="该工单已确认")
     if row["status"] != "pending_confirm":
@@ -358,11 +366,13 @@ def confirm_ticket(
 
     rating = max(1, min(5, payload.rating))
     ts = now()
-    conn.execute(
+    result = conn.execute(
         "UPDATE tickets SET status='confirmed', confirm_at=?, rating=?,"
-        " confirm_comment=?, signature=?, updated_at=? WHERE id=?",
+        " confirm_comment=?, signature=?, updated_at=? WHERE id=? AND status='pending_confirm'",
         (ts, rating, payload.comment.strip(), signature, ts, row["id"]),
     )
+    if result.rowcount != 1:
+        raise HTTPException(409, "工单状态已变更，请刷新")
     add_log(
         conn, row["id"], f"报障人 {row['contact_name']}", "签字确认完成",
         f"满意度 {rating} 星",

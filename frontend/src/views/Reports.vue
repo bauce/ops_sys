@@ -40,7 +40,7 @@
         <div class="kpi-label">平均修复</div>
         <div class="kpi-value">{{ s.avg_repair_hours }}<small>小时</small></div>
       </div>
-      <div class="kpi-card">
+      <div v-if="s.avg_rating != null" class="kpi-card">
         <div class="kpi-label">服务评分</div>
         <div class="kpi-value">{{ s.avg_rating || '—' }}<small>/ 5</small></div>
       </div>
@@ -213,7 +213,7 @@ function exportCsv() {
     ['已完成', s.value.confirmed],
     ['平均响应(小时)', s.value.avg_response_hours],
     ['平均修复(小时)', s.value.avg_repair_hours],
-    ['服务评分', s.value.avg_rating],
+    ...(s.value.avg_rating == null ? [] : [['服务评分', s.value.avg_rating]]),
     ['超时未受理', s.value.overdue_pending],
     [],
     ['工程师', '接单', '完成', '平均修复(小时)'],

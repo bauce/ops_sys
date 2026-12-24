@@ -5,7 +5,7 @@
         <div class="brand-mark">运</div>
         <span>信息化运维</span>
       </div>
-      <el-button link type="primary" @click="$router.push('/mine')">我的报障</el-button>
+      <el-button link type="primary" @click="$router.push('/mine')">报障历史{{ historyCount ? '（' + historyCount + '）' : '' }}</el-button>
     </div>
 
     <div class="pub-wrap">
@@ -218,7 +218,7 @@
       </template>
 
       <div class="pub-footer">
-        <div>同一手机号提交的单，可在「我的报障」输入手机号查询所有房间的报障单</div>
+        <div>再次使用同一浏览器扫码，点「报障历史」查看进度。清除站点数据或更换浏览器后可用手机号查询。</div>
         <div>维修完成后请报障人本人确认并手写签名</div>
       </div>
     </div>
@@ -324,9 +324,11 @@ function toggleFault(fault) {
   else selectedFaults.value.push(fault)
 }
 
+const historyCount = ref(0)
 onMounted(async () => {
   try {
     const [info, meta] = await Promise.all([api.room(qr), api.meta()])
+    historyCount.value = info.history_count || 0
     scannedRoom.value = info.room
     recent.value = info.recent_30d
     rooms.value = meta.rooms
@@ -487,6 +489,7 @@ async function submit() {
       photos: form.photos,
     })
     submitted.value = res
+    historyCount.value += 1
     ElMessage.success('提交成功')
   } catch (e) {
     ElMessage.error(e.message)
